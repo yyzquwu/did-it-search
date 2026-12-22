@@ -189,6 +189,10 @@ def _selected(rg, target, directory, glob, workspace=None):
                   *_prune(target.relative_to(base).parts)) & {target}
 
 
+def _hidden(path):
+    return path.name.startswith(".") or (os.name == "nt" and path.stat().st_file_attributes & stat.FILE_ATTRIBUTE_HIDDEN)
+
+
 def _workspace_walk(rg, root, target, hidden, glob=None):
     """Read parent rules within the workspace, including explicit re-inclusions."""
     parts = target.relative_to(root).parts
@@ -203,8 +207,7 @@ def _workspace_walk(rg, root, target, hidden, glob=None):
         opts = ("--glob", glob, *opts)
     # Naming a hidden directory makes its ancestors visible, not its hidden children.
     # These low-priority rules contain only depths, never workspace names or contents.
-    depths = [i for i, part in enumerate(parts, 1) if part.startswith(".") or
-              (os.name == "nt" and root.joinpath(*parts[:i]).stat().st_file_attributes & stat.FILE_ATTRIBUTE_HIDDEN)]
+    depths = [i for i in range(1, len(parts) + 1) if _hidden(root.joinpath(*parts[:i]))]
     if not depths:
         return _files(rg, root, *opts)
     with TemporaryDirectory() as tmp:
@@ -283,18 +286,26 @@ def _workspace_paths(rg, root, outer, target, hidden, glob=None):
     return {p for p in eligible if p.is_relative_to(target)}, incomplete
 
 
-def _outer_allowed(rg, outer, target, eligible):
-    opts = list(_prune(target.relative_to(outer).parts))
+def _parents(target, files):
+    parents = set()
+    for path in files:
+        parent = path.parent
+        while parent not in parents and parent.is_relative_to(target):
+            parents.add(parent)
+            parent = parent.parent
+    return parents
+
+
+def _restricted(rg, root, target, eligible, *flags):
+    """Walk only directories leading to already eligible files."""
+    if not eligible:
+        return set()
+    opts = list(_prune(target.relative_to(root).parts))
     if target.is_dir():
         # Keep the paths to eligible files. Prune all sibling directories before
         # ripgrep loads their ignore files, even when VCS filtering is disabled.
-        parents = set()
-        for path in eligible:
-            parent = path.parent
-            while parent not in parents and parent.is_relative_to(target):
-                parents.add(parent)
-                parent = parent.parent
-        size = _arg_size((*rg.command, *_LIST, "--hidden", "--no-ignore-vcs", *opts, *_METADATA, "--", "."))
+        parents = _parents(target, eligible)
+        size = _arg_size((*rg.command, *_LIST, *flags, *opts, *_METADATA, "--", "."))
         for parent in parents:
             with os.scandir(parent) as entries:
                 for entry in entries:
@@ -302,16 +313,15 @@ def _outer_allowed(rg, outer, target, eligible):
                     path = parent / entry.name
                     if path in parents or entry.name == ".git" or not entry.is_dir(follow_symlinks=False):
                         continue
-                    rule = "!/" + "/".join(map(_literal_glob, path.relative_to(outer).parts))
+                    rule = "!/" + "/".join(map(_literal_glob, path.relative_to(root).parts))
                     size += _arg_size(("--glob", rule)) + 2
                     if size > _ARG_LIMIT:
                         # One reachable file can have thousands of ignored siblings.
                         # Probe eligible paths directly using the same shared limits.
                         return {file for file in sorted(eligible)
-                                if file in _files(rg, outer, "--hidden", "--no-ignore-vcs",
-                                                  *_prune(file.relative_to(outer).parts))}
+                                if file in _files(rg, root, *flags, *_prune(file.relative_to(root).parts))}
                     opts.extend(("--glob", rule))
-    return eligible & _files(rg, outer, "--hidden", "--no-ignore-vcs", *opts)
+    return eligible & _files(rg, root, *flags, *opts)
 
 
 def _batches(files, base, limit):
@@ -475,8 +485,11 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         root = _walk_root(base, workspace)
         glob_args = ("--glob", glob) if glob is not None else ()
         explicit = not directory or bool(glob and not glob.startswith("!"))
-        scope = (_files(rg, target, "--no-require-git", *glob_args) if directory
-                 else _selected(rg, target, False, glob, workspace))
+        scope = set()
+        if not directory:
+            scope = _selected(rg, target, False, glob, workspace)
+        elif workspace is None or root == target:
+            scope = _files(rg, target, "--no-require-git", *glob_args)
         outer = None
         if (scope or workspace is not None) and (root / ".git").exists():
             outer = next((p for p in reversed(root.parents)
@@ -488,12 +501,16 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         if workspace is not None and (root != target or outer is not None):
             positive = glob if directory and explicit else None
             eligible, incomplete = _workspace_paths(rg, root, outer, target, explicit, positive)
-            if explicit:
-                if directory:
-                    pending = eligible - scope
+            if not directory:
                 eligible &= scope
             elif glob:
-                eligible &= _files(rg, target, "--no-ignore", "--hidden", *glob_args)
+                # Apply the glob relative to the target without walking subtrees
+                # excluded by parent rules or interpreting their ignore files.
+                flags = ("--no-ignore",) if positive else ("--no-ignore", "--hidden")
+                named = _restricted(rg, target, target, eligible, *flags, *glob_args)
+                if positive:
+                    pending = eligible - named
+                eligible = named
             if directory:
                 scope |= eligible
         elif scope and (explicit or root != target):
@@ -505,22 +522,22 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         # Repository boundaries reset Git rules. Ripgrep's .ignore and .rgignore
         # can still exclude the entire repository from a parent directory.
         if eligible and outer is not None:
-            eligible = _outer_allowed(rg, outer, target, eligible)
+            eligible = _restricted(rg, outer, target, eligible, "--hidden", "--no-ignore-vcs")
         multiline = ("--multiline",) if "\n" in pattern else ()
         literal = ("--fixed-strings", "--case-sensitive", *multiline, "-e", pattern)
         limit = _ARG_LIMIT - _arg_size((*rg.command, *_SCAN, "--files-with-matches", *literal, "--")) - 128
 
         def batches():
             nonlocal incomplete
-            # Search known files using short, directory-relative names first. Only
-            # reconcile a parent negation if the local glob walk missed candidates.
+            # A positive glob already selects matching dotfiles. Only a hidden
+            # parent (or a comment glob) can hide other names from --no-ignore.
             yield from _batches(eligible, base, limit)
-            if pending:
+            if pending and (glob.startswith("#") or any(_hidden(p) for p in _parents(target, pending) - {target})):
                 recovered, partial = _workspace_paths(rg, root, outer, target, False, glob)
                 incomplete |= partial
                 recovered &= pending
                 if recovered and outer is not None:
-                    recovered = _outer_allowed(rg, outer, target, recovered)
+                    recovered = _restricted(rg, outer, target, recovered, "--hidden", "--no-ignore-vcs")
                 scope.update(recovered)
                 eligible.update(recovered)
                 yield from _batches(recovered, base, limit)

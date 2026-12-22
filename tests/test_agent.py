@@ -221,13 +221,25 @@ class AgentTests(unittest.TestCase):
 
     def test_positive_glob_search_precedes_exclusion_inventory(self):
         self.put(".gitignore", "src/blocked/\n")
-        self.put("src/.gitignore", "blocked/\n")
         self.put("src/a.py")
         for i in range(12):
             self.put(f"src/blocked/long-generated-filename-{i}.py")
-        with patch("diditsearch.explain._OUTPUT_LIMIT", 180):
-            result = self.check("matched", 1, "report_match", "src", "*.py", complete=False)
-        self.assertEqual(result["matching_paths"], ["src/a.py"])
+        for local in (False, True):
+            if local:
+                self.put("src/.gitignore", "blocked/\n")
+            with patch("diditsearch.explain._OUTPUT_LIMIT", 180):
+                result = self.check("matched", 1, "report_match", "src", "*.py", complete=False)
+            self.assertEqual(result["matching_paths"], ["src/a.py"])
+
+    def test_workspace_exclusion_skips_bad_rules_below_target(self):
+        self.put(".gitignore", "/src/blocked/\n")
+        self.put("src/caller.py")
+        self.put("src/blocked/.ignore", "{bad\n")
+        self.put("src/blocked/decoy.py")
+        for glob in ("*.py", None, "!*.rs"):
+            result = self.check("matched", 1, "report_match", "src", glob)
+            self.assertEqual(result["matching_paths"], ["src/caller.py"])
+            self.assertEqual(result["skipped_paths"][0]["path"], "src/blocked/decoy.py")
 
     def test_positive_glob_anchors_paths_and_keeps_explicitly_visible_parents(self):
         self.put(".ignore", "!.allowed/\n")
@@ -257,6 +269,7 @@ class AgentTests(unittest.TestCase):
         path = "/".join(["directory"] * 8)
         for i in range(12):
             self.put(f"{path}/f{i}.py", "other" if i else "needle")
+        self.put(f"{path}/README.md")
         with patch("diditsearch.explain._OUTPUT_LIMIT", 1650):
             result = self.check("matched", 12, "report_match", path, "*.py")
         self.assertEqual(result["matching_paths"], [f"{path}/f0.py"])
