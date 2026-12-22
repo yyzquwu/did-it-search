@@ -209,7 +209,9 @@ class AgentTests(unittest.TestCase):
         self.put("src/.allowed/also.py")
         self.put("src/.allowed/.caller.py")
         self.put("src/blocked/ignored.py")
-        result = self.check("matched", 3, "report_match", "src", "*.py")
+        for name in ("x", "y", "z"):
+            self.put(f"src/{name}.py")
+        result = self.check("matched", 6, "report_match", "src", "*.py")
         self.assertEqual(result["matching_paths"], ["src/.allowed/.caller.py", "src/.allowed/also.py",
                                                     "src/generated/caller.py"])
         self.assertEqual([(p["path"], p["kind"]) for p in result["skipped_paths"]],
@@ -237,6 +239,34 @@ class AgentTests(unittest.TestCase):
         self.put("src[1]/deeper/lib/b.py")
         self.put("src1/lib/c.py")
         self.check("no_match", 1, "report_scoped_miss", "src[1]", "lib/*.py")
+
+    def test_nested_replay_only_budgets_matching_names(self):
+        self.put(".ignore", "!pkg/src/generated/\n")
+        self.put(".gitignore", "/pkg/\n")
+        self.put("pkg/.git/HEAD", "ref: refs/heads/main")
+        self.put("pkg/src/.gitignore", "generated/\n")
+        for i in range(257):
+            self.put(f"pkg/src/{i}.js")
+        self.check("no_files", 0, "review_glob", "pkg/src", "*.rs")
+        self.put("pkg/src/generated/caller.py")
+        result = self.check("matched", 1, "report_match", "pkg/src", "*.py")
+        self.assertEqual(result["matching_paths"], ["pkg/src/generated/caller.py"])
+
+    def test_positive_glob_does_not_repeat_long_prefix_before_scan(self):
+        self.put(".git/HEAD", "ref: refs/heads/main")
+        path = "/".join(["directory"] * 8)
+        for i in range(12):
+            self.put(f"{path}/f{i}.py", "other" if i else "needle")
+        with patch("diditsearch.explain._OUTPUT_LIMIT", 1650):
+            result = self.check("matched", 12, "report_match", path, "*.py")
+        self.assertEqual(result["matching_paths"], [f"{path}/f0.py"])
+
+    def test_glob_comment_is_not_turned_into_a_path(self):
+        self.put(".git/HEAD", "ref: refs/heads/main")
+        self.put("src/#draft/a.py", "other")
+        self.put("src/visible.py")
+        result = self.check("matched", 2, "report_match", "src", "#draft/*.py")
+        self.assertEqual(result["matching_paths"], ["src/visible.py"])
 
     def test_hidden_binary_and_directory_examples(self):
         self.put("src/.hidden")

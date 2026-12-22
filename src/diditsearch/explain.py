@@ -192,12 +192,15 @@ def _selected(rg, target, directory, glob, workspace=None):
 def _workspace_walk(rg, root, target, hidden, glob=None):
     """Read parent rules within the workspace, including explicit re-inclusions."""
     parts = target.relative_to(root).parts
-    # A basename glob applies at any depth. Anchor path globs at the requested directory.
-    if glob and "/" in glob and parts:
-        glob = "/" + "/".join((*map(_literal_glob, parts), glob))
-    opts = ("--no-require-git", *(("--glob", glob) if glob else ()), *_prune(parts))
+    opts = ("--no-require-git", *_prune(parts))
     if hidden:
+        # A positive glob overrides ignore rules. Keep this eligibility check independent.
         return _files(rg, root, "--hidden", *opts)
+    # A basename glob applies at any depth. Anchor path globs at the requested directory.
+    if glob and not glob.startswith("#") and "/" in glob and parts:
+        glob = "/" + "/".join((*map(_literal_glob, parts), glob))
+    if glob:
+        opts = ("--glob", glob, *opts)
     # Naming a hidden directory makes its ancestors visible, not its hidden children.
     # These low-priority rules contain only depths, never workspace names or contents.
     depths = [i for i, part in enumerate(parts, 1) if part.startswith(".") or
@@ -216,7 +219,8 @@ def _nested_inclusions(rg, outer, root, target, hidden, eligible, glob):
 
     # Inventory names without interpreting rules yet. An inner .gitignore may
     # unhide a file, or prune a whole directory before its rules should be read.
-    possible = _files(rg, target, "--no-ignore", "--hidden") if target.is_dir() else {target}
+    glob_args = ("--glob", glob) if glob else ()
+    possible = _files(rg, target, "--no-ignore", "--hidden", *glob_args) if target.is_dir() else {target}
     missing = possible - eligible
     if not missing:
         return set()
@@ -471,25 +475,22 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         root = _walk_root(base, workspace)
         glob_args = ("--glob", glob) if glob is not None else ()
         explicit = not directory or bool(glob and not glob.startswith("!"))
-        scope = None
-        if not directory:
-            scope = _selected(rg, target, False, glob, workspace)
-        elif workspace is None or not explicit:
-            scope = _files(rg, target, "--no-require-git", *glob_args)
+        scope = (_files(rg, target, "--no-require-git", *glob_args) if directory
+                 else _selected(rg, target, False, glob, workspace))
         outer = None
         if (scope or workspace is not None) and (root / ".git").exists():
             outer = next((p for p in reversed(root.parents)
                           if workspace is None or p.is_relative_to(workspace)
                           if (p / ".ignore").is_file() or (p / ".rgignore").is_file()), None)
         incomplete = False
-        if scope is None:
-            # A child-only glob walk can prune directories re-included by workspace rules.
-            scope, incomplete = _workspace_paths(rg, root, outer, target, False, glob)
+        pending = set()
         eligible = scope
         if workspace is not None and (root != target or outer is not None):
-            eligible, partial = _workspace_paths(rg, root, outer, target, explicit)
-            incomplete |= partial
+            positive = glob if directory and explicit else None
+            eligible, incomplete = _workspace_paths(rg, root, outer, target, explicit, positive)
             if explicit:
+                if directory:
+                    pending = eligible - scope
                 eligible &= scope
             elif glob:
                 eligible &= _files(rg, target, "--no-ignore", "--hidden", *glob_args)
@@ -508,7 +509,23 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         multiline = ("--multiline",) if "\n" in pattern else ()
         literal = ("--fixed-strings", "--case-sensitive", *multiline, "-e", pattern)
         limit = _ARG_LIMIT - _arg_size((*rg.command, *_SCAN, "--files-with-matches", *literal, "--")) - 128
-        for batch in _batches(eligible, base, limit):
+
+        def batches():
+            nonlocal incomplete
+            # Search known files using short, directory-relative names first. Only
+            # reconcile a parent negation if the local glob walk missed candidates.
+            yield from _batches(eligible, base, limit)
+            if pending:
+                recovered, partial = _workspace_paths(rg, root, outer, target, False, glob)
+                incomplete |= partial
+                recovered &= pending
+                if recovered and outer is not None:
+                    recovered = _outer_allowed(rg, outer, target, recovered)
+                scope.update(recovered)
+                eligible.update(recovered)
+                yield from _batches(recovered, base, limit)
+
+        for batch in batches():
             code, out, err = rg.run(base, *_SCAN, "--text", "--files-without-match", "-e", r"\x00", "--", *batch)
             text = _names(out)
             if code in (0, 1) and not err:
@@ -525,7 +542,7 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                 hits = _names(out)
                 matched |= bool(hits)
                 if matches is not None and hits:
-                    matches.extend(base / p for p in nsmallest(_EXAMPLE_LIMIT - len(matches), hits))
+                    matches[:] = nsmallest(_EXAMPLE_LIMIT, chain(matches, (base / p for p in hits)))
                 searched += len(paths)
                 incomplete |= code not in (0, 1) or bool(err)
         if incomplete:
