@@ -189,10 +189,13 @@ def _selected(rg, target, directory, glob, workspace=None):
                   *_prune(target.relative_to(base).parts)) & {target}
 
 
-def _workspace_walk(rg, root, target, hidden):
+def _workspace_walk(rg, root, target, hidden, glob=None):
     """Read parent rules within the workspace, including explicit re-inclusions."""
     parts = target.relative_to(root).parts
-    opts = ("--no-require-git", *_prune(parts))
+    # A basename glob applies at any depth. Anchor path globs at the requested directory.
+    if glob and "/" in glob and parts:
+        glob = "/" + "/".join((*map(_literal_glob, parts), glob))
+    opts = ("--no-require-git", *(("--glob", glob) if glob else ()), *_prune(parts))
     if hidden:
         return _files(rg, root, "--hidden", *opts)
     # Naming a hidden directory makes its ancestors visible, not its hidden children.
@@ -207,7 +210,7 @@ def _workspace_walk(rg, root, target, hidden):
         return _files(rg, root, *opts, "--ignore-file", str(rules))
 
 
-def _nested_inclusions(rg, outer, root, target, hidden, eligible):
+def _nested_inclusions(rg, outer, root, target, hidden, eligible, glob):
     """Replay ambiguous names when the outer Git walk prunes the entire nested repo."""
     from .evidence_rules import _read_small, _regular, _stat
 
@@ -257,8 +260,23 @@ def _nested_inclusions(rg, outer, root, target, hidden, eligible):
                     rg.left -= len(data)
                     (dst / name).parent.mkdir(exist_ok=True)
                     (dst / name).write_bytes(data)
-        found = _workspace_walk(rg, tree, tree / target.relative_to(outer), hidden)
+        found = _workspace_walk(rg, tree, tree / target.relative_to(outer), hidden, glob)
         return missing & {outer / p.relative_to(tree) for p in found}
+
+
+def _workspace_paths(rg, root, outer, target, hidden, glob=None):
+    # A child-only walk loses parent negations. A parent-only walk may prune
+    # a nested repository via Git rules that stop at its boundary.
+    eligible = _workspace_walk(rg, root, target, hidden, glob)
+    incomplete = False
+    if outer is not None:
+        inherited = _workspace_walk(rg, outer, target, hidden, glob)
+        try:
+            eligible |= inherited or _nested_inclusions(rg, outer, root, target, hidden, eligible, glob)
+        except (OSError, _Incomplete):
+            # Still search verified files. A miss cannot be conclusive.
+            incomplete = True
+    return {p for p in eligible if p.is_relative_to(target)}, incomplete
 
 
 def _outer_allowed(rg, outer, target, eligible):
@@ -451,31 +469,26 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
             rg.command += ("--no-ignore-parent", "--no-ignore-global")
         base = target if directory else target.parent
         root = _walk_root(base, workspace)
-        # Let ripgrep resolve hidden entries and explicit ignore negations together.
-        # Running from the requested directory also honors an explicitly named dot-directory.
         glob_args = ("--glob", glob) if glob is not None else ()
-        scope = (_files(rg, target, "--no-require-git", *glob_args) if directory
-                 else _selected(rg, target, False, glob, workspace))
+        explicit = not directory or bool(glob and not glob.startswith("!"))
+        scope = None
+        if not directory:
+            scope = _selected(rg, target, False, glob, workspace)
+        elif workspace is None or not explicit:
+            scope = _files(rg, target, "--no-require-git", *glob_args)
         outer = None
         if (scope or workspace is not None) and (root / ".git").exists():
             outer = next((p for p in reversed(root.parents)
                           if workspace is None or p.is_relative_to(workspace)
                           if (p / ".ignore").is_file() or (p / ".rgignore").is_file()), None)
-        eligible = scope
         incomplete = False
-        explicit = not directory or bool(glob and not glob.startswith("!"))
+        if scope is None:
+            # A child-only glob walk can prune directories re-included by workspace rules.
+            scope, incomplete = _workspace_paths(rg, root, outer, target, False, glob)
+        eligible = scope
         if workspace is not None and (root != target or outer is not None):
-            # A child-only walk loses parent negations. A parent-only walk may prune
-            # a nested repository via Git rules that stop at its boundary.
-            eligible = _workspace_walk(rg, root, target, explicit)
-            if outer is not None:
-                inherited = _workspace_walk(rg, outer, target, explicit)
-                try:
-                    eligible |= inherited or _nested_inclusions(rg, outer, root, target, explicit, eligible)
-                except (OSError, _Incomplete):
-                    # Still search independently verified files. A miss cannot be conclusive.
-                    incomplete = True
-            eligible = {p for p in eligible if p.is_relative_to(target)}
+            eligible, partial = _workspace_paths(rg, root, outer, target, explicit)
+            incomplete |= partial
             if explicit:
                 eligible &= scope
             elif glob:

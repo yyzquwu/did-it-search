@@ -57,6 +57,7 @@ class AgentTests(unittest.TestCase):
     def check(self, status, count, action, path=".", glob=None, pattern="needle", complete=True, **opts):
         if not shutil.which("rg"):
             self.skipTest("ripgrep is unavailable")
+        opts.setdefault("timeout", 20)
         result = diagnose_search(self.root, pattern, path, glob, **opts)
         self.assertEqual(set(result), {"schema_version", "status", "coverage_complete", "files_searched",
                                        "matching_paths", "skipped_paths", "next_step"})
@@ -103,10 +104,10 @@ class AgentTests(unittest.TestCase):
         self.put("other/caller.py", "decoy")
         for literal, name in [("hidden target", ".hit"), ("needle", "caller.py")]:
             for glob in (None, "!*.txt"):
-                result = self.check("matched", 2, "report_match", "src", glob, pattern=literal, timeout=20)
+                result = self.check("matched", 2, "report_match", "src", glob, pattern=literal)
                 self.assertEqual(result["matching_paths"], ["src/" + name])
-        self.check("no_match", 2, "report_scoped_miss", "src", pattern="decoy", timeout=20)
-        result = self.check("no_match", 1, "report_scoped_miss", "src", "!*.py", timeout=20)
+        self.check("no_match", 2, "report_scoped_miss", "src", pattern="decoy")
+        result = self.check("no_match", 1, "report_scoped_miss", "src", "!*.py")
         self.assertEqual(result["matching_paths"], [])
 
     def test_hidden_target_and_nested_repository_respect_parent_rules(self):
@@ -116,17 +117,17 @@ class AgentTests(unittest.TestCase):
         self.put("pkg/.src/.hit")
         self.put("pkg/.src/.sibling")
         self.put("pkg/.src/caller.py")
-        result = self.check("matched", 2, "report_match", "pkg/.src", timeout=20)
+        result = self.check("matched", 2, "report_match", "pkg/.src")
         self.assertEqual(result["matching_paths"], ["pkg/.src/.hit", "pkg/.src/caller.py"])
         self.assertEqual(result["skipped_paths"][0]["path"], "pkg/.src/.sibling")
-        self.check("matched", 1, "report_match", "pkg/.src/caller.py", timeout=20)
+        self.check("matched", 1, "report_match", "pkg/.src/caller.py")
         self.put(".ignore", "/pkg/.src/\n")
-        self.check("partial", 0, "review_file", "pkg/.src", timeout=20)
+        self.check("partial", 0, "review_file", "pkg/.src")
 
     def test_ignored_parent_is_not_unhidden_by_explicit_directory(self):
         self.put(".gitignore", ".config/\n")
         self.put(".config/plugin/module.py")
-        result = self.check("partial", 0, "review_file", ".config/plugin", timeout=20)
+        result = self.check("partial", 0, "review_file", ".config/plugin")
         self.assertEqual(result["matching_paths"], [])
 
     def test_nested_ignore_negations_survive_outer_git_pruning(self):
@@ -140,10 +141,10 @@ class AgentTests(unittest.TestCase):
         self.put("pkg/src/.gitignore", "caller.py\nother.py\nblocked/\n")
         self.put("pkg/src/other.py", "decoy")
         self.put("pkg/src/blocked/decoy.py", "decoy")
-        result = self.check("matched", 3, "report_match", "pkg/src", timeout=20)
+        result = self.check("matched", 3, "report_match", "pkg/src")
         self.assertEqual(result["matching_paths"], ["pkg/src/.hit", "pkg/src/caller.py"])
-        self.check("matched", 1, "report_match", "pkg/src/caller.py", timeout=20)
-        self.check("partial", 3, "review_file", "pkg/src", pattern="decoy", timeout=20)
+        self.check("matched", 1, "report_match", "pkg/src/caller.py")
+        self.check("partial", 3, "review_file", "pkg/src", pattern="decoy")
 
     def test_reincluded_directory_still_respects_its_own_exclusions(self):
         self.put(".gitignore", "/pkg/\n")
@@ -156,7 +157,7 @@ class AgentTests(unittest.TestCase):
         self.put("pkg/src/generated/app.py")
         self.put("pkg/src/.extra/item.py")
         self.put("pkg/src/other.py", "unrelated")
-        result = self.check("matched", 4, "report_match", "pkg/src", timeout=20)
+        result = self.check("matched", 4, "report_match", "pkg/src")
         self.assertEqual(result["matching_paths"], ["pkg/src/.extra/item.py", "pkg/src/generated/.hit",
                                                     "pkg/src/generated/app.py"])
         self.assertEqual(result["skipped_paths"][0]["path"], "pkg/src/generated/skip.py")
@@ -169,11 +170,11 @@ class AgentTests(unittest.TestCase):
         self.put("pkg/src/blocked/.ignore", "{bad\n")
         self.put("pkg/src/blocked/decoy.py", "decoy")
         self.put("pkg/src/main.py")
-        result = self.check("matched", 1, "report_match", "pkg/src", timeout=20)
+        result = self.check("matched", 1, "report_match", "pkg/src")
         self.assertEqual(result["matching_paths"], ["pkg/src/main.py"])
         with patch("diditsearch.explain._NESTED_LIMIT", 0):
-            self.check("matched", None, "report_match", "pkg/src", timeout=20, complete=False)
-            self.check("partial", None, "narrow_scope", "pkg/src", pattern="absent", timeout=20, complete=False)
+            self.check("matched", None, "report_match", "pkg/src", complete=False)
+            self.check("partial", None, "narrow_scope", "pkg/src", pattern="absent", complete=False)
 
     def test_empty_missing_bad_and_excluded(self):
         self.check("no_files", 0, "review_scope")
@@ -198,6 +199,44 @@ class AgentTests(unittest.TestCase):
             self.assertEqual(result["skipped_paths"], [dict(path="src/ignored.py", kind="ignored", is_dir=False)])
             self.assertEqual(result["next_step"], dict(action="review_file", path="src/ignored.py",
                                                        requires_approval=True))
+
+    def test_positive_glob_respects_reincluded_directory(self):
+        self.put(".ignore", "!src/generated/\n!src/.allowed/\n")
+        self.put("src/.gitignore", "generated/\nblocked/\n")
+        self.put("src/generated/caller.py")
+        self.put("src/generated/.cache/hidden.py")
+        self.put("src/generated/other.js")
+        self.put("src/.allowed/also.py")
+        self.put("src/.allowed/.caller.py")
+        self.put("src/blocked/ignored.py")
+        result = self.check("matched", 3, "report_match", "src", "*.py")
+        self.assertEqual(result["matching_paths"], ["src/.allowed/.caller.py", "src/.allowed/also.py",
+                                                    "src/generated/caller.py"])
+        self.assertEqual([(p["path"], p["kind"]) for p in result["skipped_paths"]],
+                         [("src/blocked/ignored.py", "ignored"), ("src/generated/.cache", "hidden")])
+        result = self.check("matched", 1, "report_match", "src", "generated/*.py")
+        self.assertEqual(result["matching_paths"], ["src/generated/caller.py"])
+
+    def test_positive_glob_search_precedes_exclusion_inventory(self):
+        self.put(".gitignore", "src/blocked/\n")
+        self.put("src/.gitignore", "blocked/\n")
+        self.put("src/a.py")
+        for i in range(12):
+            self.put(f"src/blocked/long-generated-filename-{i}.py")
+        with patch("diditsearch.explain._OUTPUT_LIMIT", 180):
+            result = self.check("matched", 1, "report_match", "src", "*.py", complete=False)
+        self.assertEqual(result["matching_paths"], ["src/a.py"])
+
+    def test_positive_glob_anchors_paths_and_keeps_explicitly_visible_parents(self):
+        self.put(".ignore", "!.allowed/\n")
+        self.put(".allowed/.caller.py")
+        self.put("main.py", "other")
+        result = self.check("matched", 2, "report_match", glob="*.py")
+        self.assertEqual(result["matching_paths"], [".allowed/.caller.py"])
+        self.put("src[1]/lib/a.py", "other")
+        self.put("src[1]/deeper/lib/b.py")
+        self.put("src1/lib/c.py")
+        self.check("no_match", 1, "report_scoped_miss", "src[1]", "lib/*.py")
 
     def test_hidden_binary_and_directory_examples(self):
         self.put("src/.hidden")
