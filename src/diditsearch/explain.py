@@ -15,6 +15,7 @@ from typing import Literal, TypedDict
 _OUTPUT_LIMIT = 4 * 1024 * 1024
 _PROCESS_LIMIT = 64
 _ARG_LIMIT = 24_000
+_GLOB_LIMIT = 1024 * 1024
 _METADATA = ("--iglob" if os.name == "nt" else "--glob", "!**/.git")
 _IGNORE_MARKERS = (".rgignore", ".ignore", ".gitignore", ".git")
 _CONTROL_NAMES = set(map(Path, _IGNORE_MARKERS))
@@ -76,15 +77,39 @@ class _Ripgrep:
             raise _Incomplete("Search exceeded its time limit.")
         return remaining
 
-    def run(self, cwd, *args):
+    def _long_listing(self, cwd, args):
+        # Keep glob precedence. Each line is one --glob= argument, including
+        # any leading # or whitespace in the pattern. Never load user config.
+        flags, it = [], iter(args)
+        with TemporaryDirectory() as tmp:
+            config = Path(tmp) / "globs"
+            with config.open("w", encoding="utf-8", newline="\n") as out:
+                for arg in it:
+                    if arg != "--glob":
+                        flags.append(arg)
+                        continue
+                    glob = next(it)
+                    if not glob.isprintable() or glob.rstrip() != glob:
+                        raise _Incomplete("Cannot encode directory filters as single-line globs.")
+                    out.write(f"--glob={glob}\n")
+            return self.run(cwd, *flags, config=config)
+
+    def run(self, cwd, *args, config=None):
         self.remaining()
         if not self.runs:
             raise _Incomplete("Search exceeded its ripgrep process limit.")
-        if _arg_size((*self.command, *args)) > _ARG_LIMIT:
+        size = _arg_size((*self.command, *args))
+        if size > _ARG_LIMIT:
+            if config is None and args[:2] == _LIST and "--glob" in args and size <= _GLOB_LIMIT:
+                return self._long_listing(cwd, args)
             raise _Incomplete("Search scope exceeded the command-line size limit.")
+        command, env = self.command, None
+        if config is not None:
+            command = tuple(arg for arg in command if arg != "--no-config")
+            env = dict(os.environ, RIPGREP_CONFIG_PATH=str(config))
         self.runs -= 1
         out, err = bytearray(), bytearray()
-        with subprocess.Popen((*self.command, *args), cwd=cwd, stdin=subprocess.DEVNULL,
+        with subprocess.Popen((*command, *args), cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
             def read(pipe, dst, limit):
                 dst.extend(pipe.read(limit + 1))
@@ -235,6 +260,8 @@ def _nested_inclusions(rg, outer, root, target, hidden, eligible, glob, possible
     if possible is None:
         glob_args = ("--glob", glob) if glob else ()
         possible = _files(rg, target, "--no-ignore", "--hidden", *glob_args) if target.is_dir() else {target}
+    elif glob:
+        possible = _restricted(rg, target, target, possible, "--no-ignore", "--hidden", "--glob", glob)
     missing = possible - eligible
     if not missing:
         return set()
@@ -343,14 +370,8 @@ def _restricted(rg, root, target, eligible, *flags):
                     # The directory suffix also keeps ripgrep from trimming literal trailing spaces.
                     rule = "!/" + "/".join(map(_literal_glob, path.relative_to(root).parts)) + "/"
                     size += _arg_size(("--glob", rule)) + 2
-                    if size > _ARG_LIMIT:
-                        # Keep the root for inherited rules.
-                        # Probe each parent once without descending into siblings.
-                        named = set()
-                        for folder in sorted({p.parent for p in eligible}):
-                            parts = folder.relative_to(root).parts
-                            named.update(_files(rg, root, *flags, *_prune(parts), "--max-depth", str(len(parts) + 1)))
-                        return eligible & named
+                    if size > _GLOB_LIMIT:
+                        raise _Incomplete("Too many directory filters.")
                     opts.extend(("--glob", rule))
     return eligible & _files(rg, root, *flags, *opts)
 
@@ -521,6 +542,13 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
             scope = _selected(rg, target, False, glob, workspace)
         elif workspace is None:
             scope = _files(rg, target, "--no-require-git", *glob_args)
+        elif explicit:
+            # A quiet name-only probe can prove a glob empty without printing
+            # every unrelated filename. Include hidden and ignored candidates.
+            code, _, err = rg.run(target, *_LIST, "--quiet", "--no-ignore", "--hidden", *glob_args,
+                                 *_METADATA, "--", ".")
+            if code == 1 and not err:
+                return _result("no_files", "No files were selected by the requested scope.", 0, coverage_complete=True)
         outer = None
         if (scope or workspace is not None) and (root / ".git").exists():
             outer = next((p for p in reversed(root.parents)

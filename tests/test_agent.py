@@ -340,6 +340,47 @@ class AgentTests(unittest.TestCase):
                 result = self.check("matched", 1 if path == "src" else 2, "report_match", path, "*")
                 self.assertEqual(result["matching_paths"], ["src/.github/workflow.yml"])
 
+    def test_ignored_siblings_do_not_force_a_probe_per_hidden_parent(self):
+        self.put(".gitignore", "src/cache-*/\n")
+        for i in range(24):
+            self.put(f"src/cache-generated-directory-with-a-long-name-{i}/.ignore", "{bad\n")
+            self.put(f"src/.github/module-{i}/workflow.yml", "other")
+        caller = "src/.github/" + "m" * 100 + "/workflow.yml"
+        self.put(caller)
+        config = self.put("external", "--glob=!*\n")
+        with (patch.dict(os.environ, {"RIPGREP_CONFIG_PATH": str(config)}),
+              patch.object(_Ripgrep, "run", autospec=True, side_effect=_Ripgrep.run) as run,
+              patch("diditsearch.explain._ARG_LIMIT", 1200), patch("diditsearch.explain._PROCESS_LIMIT", 12)):
+            result = self.check("matched", 25, "report_match", "src", "*")
+        self.assertEqual(result["matching_paths"], [caller])
+        [filters] = [c.kwargs["config"] for c in run.call_args_list if "config" in c.kwargs]
+        self.assertFalse(filters.exists())
+
+    @unittest.skipIf(os.name == "nt", "Windows disallows newlines in filenames")
+    def test_multiline_directory_filter_stops_before_spilling(self):
+        self.put(".gitignore", "src/cache-*/\n")
+        self.put("src/.github/workflow.yml")
+        for i in range(24):
+            (self.root / f"src/cache-generated-directory-with-a-long-name-\n{i}").mkdir()
+        with patch("diditsearch.explain._ARG_LIMIT", 1200):
+            self.check("partial", None, "narrow_scope", "src", "*", complete=False)
+
+    def test_nested_replay_only_budgets_matching_hidden_names(self):
+        self.put(".ignore", "!pkg/src/.allowed/\n")
+        self.put(".gitignore", "/pkg/\n")
+        self.put("pkg/.git/HEAD", "ref: refs/heads/main")
+        self.put("pkg/src/.allowed/caller.py")
+        self.put("pkg/src/.allowed/other.js")
+        with patch("diditsearch.explain._NESTED_LIMIT", 1):
+            result = self.check("matched", 1, "report_match", "pkg/src", "*.py")
+        self.assertEqual(result["matching_paths"], ["pkg/src/.allowed/caller.py"])
+
+    def test_empty_glob_does_not_inventory_unrelated_names(self):
+        for i in range(12):
+            self.put(f"long-generated-filename-{i}.json")
+        with patch("diditsearch.explain._OUTPUT_LIMIT", 180):
+            self.check("no_files", 0, "review_glob", glob="*.rs")
+
     @unittest.skipIf(os.name == "nt", "Windows normalizes trailing spaces in directory names")
     def test_trailing_space_in_an_empty_sibling_does_not_prune_a_match(self):
         self.put(".git/HEAD", "ref: refs/heads/main")
