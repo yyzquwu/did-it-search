@@ -8,6 +8,7 @@ import time
 from heapq import nsmallest
 from itertools import chain
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Thread
 from typing import Literal, TypedDict
 
@@ -185,6 +186,24 @@ def _selected(rg, target, directory, glob, workspace=None):
     base = cwd if target.is_relative_to(cwd) else target.parent
     return _files(rg, base, "--no-ignore", "--hidden", *glob_args,
                   *_prune(target.relative_to(base).parts)) & {target}
+
+
+def _workspace_walk(rg, root, target, hidden):
+    """Read parent rules within the workspace, including explicit re-inclusions."""
+    parts = target.relative_to(root).parts
+    opts = ("--no-require-git", *_prune(parts))
+    if hidden:
+        return _files(rg, root, "--hidden", *opts)
+    # Naming a hidden directory makes its ancestors visible, not its hidden children.
+    # These low-priority rules contain only depths, never workspace names or contents.
+    depths = [i for i, part in enumerate(parts, 1) if part.startswith(".") or
+              (os.name == "nt" and root.joinpath(*parts[:i]).stat().st_file_attributes & stat.FILE_ATTRIBUTE_HIDDEN)]
+    if not depths:
+        return _files(rg, root, *opts)
+    with TemporaryDirectory() as tmp:
+        rules = Path(tmp) / "parents"
+        rules.write_text("".join("!" + "/*" * i + "/\n" for i in depths), encoding="ascii")
+        return _files(rg, root, *opts, "--ignore-file", str(rules))
 
 
 def _outer_allowed(rg, outer, target, eligible):
@@ -382,8 +401,27 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         glob_args = ("--glob", glob) if glob is not None else ()
         scope = (_files(rg, target, "--no-require-git", *glob_args) if directory
                  else _selected(rg, target, False, glob, workspace))
+        outer = None
+        if (root / ".git").exists():
+            outer = next((p for p in reversed(root.parents)
+                          if workspace is None or p.is_relative_to(workspace)
+                          if (p / ".ignore").is_file() or (p / ".rgignore").is_file()), None)
         eligible = scope
-        if scope and (not directory or root != target or (glob and not glob.startswith("!"))):
+        explicit = not directory or bool(glob and not glob.startswith("!"))
+        if workspace is not None and (root != target or outer is not None):
+            # A child-only walk loses parent negations. A parent-only walk may prune
+            # a nested repository via Git rules that stop at its boundary.
+            eligible = _workspace_walk(rg, root, target, explicit)
+            if outer is not None:
+                eligible |= _workspace_walk(rg, outer, target, explicit)
+            eligible = {p for p in eligible if p.is_relative_to(target)}
+            if explicit:
+                eligible &= scope
+            elif glob:
+                eligible &= _files(rg, target, "--no-ignore", "--hidden", *glob_args)
+            if directory:
+                scope |= eligible
+        elif scope and (explicit or root != target):
             # A positive glob or an explicit target can override an ignore. Require
             # membership in an independent ignore-aware walk before reading file contents.
             allowed = _files(rg, root, "--no-require-git", "--hidden",
@@ -391,12 +429,8 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
             eligible = scope & allowed
         # Repository boundaries reset Git rules. Ripgrep's .ignore and .rgignore
         # can still exclude the entire repository from a parent directory.
-        if eligible and (root / ".git").exists():
-            outer = next((p for p in reversed(root.parents)
-                          if workspace is None or p.is_relative_to(workspace)
-                          if (p / ".ignore").is_file() or (p / ".rgignore").is_file()), None)
-            if outer is not None:
-                eligible = _outer_allowed(rg, outer, target, eligible)
+        if eligible and outer is not None:
+            eligible = _outer_allowed(rg, outer, target, eligible)
         multiline = ("--multiline",) if "\n" in pattern else ()
         literal = ("--fixed-strings", "--case-sensitive", *multiline, "-e", pattern)
         limit = _ARG_LIMIT - _arg_size((*rg.command, *_SCAN, "--files-with-matches", *literal, "--")) - 128

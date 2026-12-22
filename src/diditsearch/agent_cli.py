@@ -16,7 +16,7 @@ _TOOLS = {
         {"pattern": {"type": "string", "minLength": 1, "maxLength": 4096},
          "path": {"type": "string", "minLength": 1, "maxLength": 1024, "default": "."},
          "glob": {"type": ["string", "null"], "minLength": 1, "maxLength": 512,
-                  "description": "Optional ripgrep glob relative to the requested directory."},
+                  "description": "Relative to the requested directory, or to the workspace for an explicit file."},
          "timeout": {"type": "number", "exclusiveMinimum": 0, "maximum": 30, "default": 5}},
         ["pattern"],
         {"status": {"enum": ["matched", "no_match", "no_files", "missing_path", "partial", "error"]},

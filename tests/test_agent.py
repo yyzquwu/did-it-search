@@ -95,6 +95,40 @@ class AgentTests(unittest.TestCase):
         self.put("pkg/.gitignore", "src/\n")
         self.check("partial", 0, "review_file", "pkg/src")
 
+    def test_directory_search_preserves_workspace_negations(self):
+        self.put(".ignore", "!src/.hit\n!src/caller.py\n")
+        self.put("src/.hit", "hidden target")
+        self.put("src/.gitignore", "caller.py\n")
+        self.put("src/caller.py")
+        self.put("other/caller.py", "decoy")
+        for literal, name in [("hidden target", ".hit"), ("needle", "caller.py")]:
+            for glob in (None, "!*.txt"):
+                result = self.check("matched", 2, "report_match", "src", glob, pattern=literal, timeout=20)
+                self.assertEqual(result["matching_paths"], ["src/" + name])
+        self.check("no_match", 2, "report_scoped_miss", "src", pattern="decoy", timeout=20)
+        result = self.check("no_match", 1, "report_scoped_miss", "src", "!*.py", timeout=20)
+        self.assertEqual(result["matching_paths"], [])
+
+    def test_hidden_target_and_nested_repository_respect_parent_rules(self):
+        self.put(".ignore", "!pkg/.src/.hit\n!pkg/.src/caller.py\n")
+        self.put("pkg/.git/HEAD", "ref: refs/heads/main")
+        self.put("pkg/.src/.gitignore", "caller.py\n")
+        self.put("pkg/.src/.hit")
+        self.put("pkg/.src/.sibling")
+        self.put("pkg/.src/caller.py")
+        result = self.check("matched", 2, "report_match", "pkg/.src", timeout=20)
+        self.assertEqual(result["matching_paths"], ["pkg/.src/.hit", "pkg/.src/caller.py"])
+        self.assertEqual(result["skipped_paths"][0]["path"], "pkg/.src/.sibling")
+        self.check("matched", 1, "report_match", "pkg/.src/caller.py", timeout=20)
+        self.put(".ignore", "/pkg/.src/\n")
+        self.check("partial", 0, "review_file", "pkg/.src", timeout=20)
+
+    def test_ignored_parent_is_not_unhidden_by_explicit_directory(self):
+        self.put(".gitignore", ".config/\n")
+        self.put(".config/plugin/module.py")
+        result = self.check("partial", 0, "review_file", ".config/plugin", timeout=20)
+        self.assertEqual(result["matching_paths"], [])
+
     def test_empty_missing_bad_and_excluded(self):
         self.check("no_files", 0, "review_scope")
         self.check("missing_path", 0, "check_path", "missing", complete=False)
