@@ -281,6 +281,33 @@ class AgentTests(unittest.TestCase):
         result = self.check("matched", 2, "report_match", "src", "#draft/*.py")
         self.assertEqual(result["matching_paths"], ["src/visible.py"])
 
+    def test_selective_glob_with_many_empty_siblings(self):
+        self.put(".git/HEAD", "ref: refs/heads/main")
+        self.put("src/caller.py")
+        for i in range(32):
+            self.put(f"src/{i}.js")
+            (self.root / f"src/empty-generated-directory-with-a-long-name-{i}").mkdir()
+        with patch("diditsearch.explain._ARG_LIMIT", 1200), patch("diditsearch.explain._PROCESS_LIMIT", 12):
+            result = self.check("matched", 1, "report_match", "src", "caller.py")
+        self.assertEqual(result["matching_paths"], ["src/caller.py"])
+
+    @unittest.skipIf(os.name == "nt", "Windows normalizes trailing spaces in directory names")
+    def test_trailing_space_in_an_empty_sibling_does_not_prune_a_match(self):
+        self.put(".git/HEAD", "ref: refs/heads/main")
+        self.put("src/keep/caller.py")
+        (self.root / "src/keep ").mkdir()
+        result = self.check("matched", 1, "report_match", "src", "*.py")
+        self.assertEqual(result["matching_paths"], ["src/keep/caller.py"])
+
+    def test_glob_is_valid_when_parent_excludes_a_locally_visible_caller(self):
+        self.put("src/.cache/caller.py")
+        self.check("no_files", 0, "review_exclusions", "src", "*.py")
+        self.put(".gitignore", "src/\n")
+        self.put("src/.ignore", "!.cache/\n")
+        result = self.check("partial", 0, "review_file", "src", "*.py")
+        self.assertEqual(result["next_step"]["path"], "src/.cache/caller.py")
+        self.assertEqual(result["skipped_paths"][0]["kind"], "ignored")
+
     def test_hidden_binary_and_directory_examples(self):
         self.put("src/.hidden")
         self.put("src/visible", "other")

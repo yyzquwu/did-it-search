@@ -46,7 +46,7 @@ def _next(report, path, glob, skipped):
         return {"action": action.get(report["detail"], "check_search")}
     if not report["coverage_complete"]:
         return {"action": "narrow_scope"}
-    if status == "no_files" and glob is not None:
+    if status == "no_files" and glob is not None and all(p["kind"] == "excluded" for p in report["skipped_paths"]):
         return {"action": "review_glob", "path": path, "glob": None, "requires_approval": True}
     if status == "partial" or report["skipped_paths"]:
         for item in skipped:

@@ -313,9 +313,14 @@ def _restricted(rg, root, target, eligible, *flags):
                     path = parent / entry.name
                     if path in parents or entry.name == ".git" or not entry.is_dir(follow_symlinks=False):
                         continue
-                    rule = "!/" + "/".join(map(_literal_glob, path.relative_to(root).parts))
+                    # The directory suffix also keeps ripgrep from trimming literal trailing spaces.
+                    rule = "!/" + "/".join(map(_literal_glob, path.relative_to(root).parts)) + "/"
                     size += _arg_size(("--glob", rule)) + 2
                     if size > _ARG_LIMIT:
+                        if "--no-ignore" in flags:
+                            # This pass only selects names. Keep the exclusions that
+                            # fit and intersect one glob listing with known candidates.
+                            return eligible & _files(rg, root, *flags, *opts)
                         # One reachable file can have thousands of ignored siblings.
                         # Probe eligible paths directly using the same shared limits.
                         return {file for file in sorted(eligible)
@@ -576,10 +581,18 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
             if directory:
                 all_selected = _files(rg, target, "--no-ignore", "--hidden", *glob_args) | selected
                 hidden_paths = {p for p in all_selected - selected if Path(p.name) not in _CONTROL_NAMES}
-                hidden = len(hidden_paths)
                 if hidden_paths:
+                    # A local rule can unhide a name below a workspace exclusion.
+                    # This last pass only refines the explanation, never eligibility.
+                    if workspace is not None and root != target:
+                        local = _restricted(rg, target, target, hidden_paths, "--no-require-git", *glob_args)
+                        selected.update(local)
+                        skipped.update(dict.fromkeys(local, "ignored"))
+                        ignored += len(local)
+                        hidden_paths -= local
                     skipped.update(dict.fromkeys(hidden_paths, "hidden"))
                     examples = _sample(base, all_selected, skipped, binaries, rg.remaining)
+                hidden = len(hidden_paths)
             elif not selected and Path(target.name) not in _CONTROL_NAMES:
                 examples = [_skip(base, target, "excluded")]
             rg.remaining()
