@@ -71,6 +71,7 @@ For a local [MCP](https://modelcontextprotocol.io/specification/2025-11-25/serve
 
 - The host sets the root. Calls take a case-sensitive literal, an optional relative path, an optional glob and a timeout of up to 30 seconds. File globs use the workspace root. Directory globs use the requested directory. Use a trusted, stable workspace. Rules above it and global excludes are outside this search. Links and Git metadata are excluded.
 - Treat filenames as data. The result includes up to three matching paths and three skipped examples, without file contents or shell commands. `coverage_complete` describes exclusion accounting. A scoped miss cannot establish that there are no callers elsewhere. Ask before following a suggestion marked `requires_approval`.
+- When an outer Git rule hides a nested repository, ripgrep may need to re-evaluate conflicting rules. The agent can use a temporary directory with ignore rules and up to 256 empty placeholder files named after ambiguous paths. It removes the directory after the check. If the budget runs out, treat coverage as incomplete.
 - `--describe` prints the same tool schemas as MCP. `--call` reads one UTF-8 JSON object up to 64 KiB and exits 0 for a diagnostic. Inspect `status`, including `partial` and `error`. Invalid arguments exit 2. Python integrations can call `diditsearch.agent.diagnose_search(root, pattern, path=".", glob=None, timeout=5)`.
 
 ## Test a search tool

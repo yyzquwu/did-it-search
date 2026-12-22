@@ -129,6 +129,36 @@ class AgentTests(unittest.TestCase):
         result = self.check("partial", 0, "review_file", ".config/plugin", timeout=20)
         self.assertEqual(result["matching_paths"], [])
 
+    def test_nested_ignore_negations_survive_outer_git_pruning(self):
+        self.put(".git/HEAD", "ref: refs/heads/main")
+        self.put(".gitignore", "/pkg/\n")
+        self.put(".ignore", "!pkg/src/.hit\n!pkg/src/caller.py\n!pkg/src/blocked/decoy.py\n")
+        self.put("pkg/.git/HEAD", "ref: refs/heads/main")
+        self.put("pkg/src/visible.py", "unrelated")
+        self.put("pkg/src/.hit")
+        self.put("pkg/src/caller.py")
+        self.put("pkg/src/.gitignore", "caller.py\nother.py\nblocked/\n")
+        self.put("pkg/src/other.py", "decoy")
+        self.put("pkg/src/blocked/decoy.py", "decoy")
+        result = self.check("matched", 3, "report_match", "pkg/src", timeout=20)
+        self.assertEqual(result["matching_paths"], ["pkg/src/.hit", "pkg/src/caller.py"])
+        self.check("matched", 1, "report_match", "pkg/src/caller.py", timeout=20)
+        self.check("partial", 3, "review_file", "pkg/src", pattern="decoy", timeout=20)
+
+    def test_reincluded_directory_still_respects_its_own_exclusions(self):
+        self.put(".gitignore", "/pkg/\n")
+        self.put(".ignore", "!pkg/src/.extra/\n!pkg/src/generated/\n")
+        self.put("pkg/.git/HEAD", "ref: refs/heads/main")
+        self.put("pkg/src/.gitignore", "generated/\n")
+        self.put("pkg/src/generated/.gitignore", "skip.py\n")
+        self.put("pkg/src/generated/skip.py", "decoy")
+        self.put("pkg/src/generated/app.py")
+        self.put("pkg/src/.extra/item.py")
+        self.put("pkg/src/other.py", "unrelated")
+        result = self.check("matched", 3, "report_match", "pkg/src", timeout=20)
+        self.assertEqual(result["matching_paths"], ["pkg/src/.extra/item.py", "pkg/src/generated/app.py"])
+        self.assertEqual(result["skipped_paths"][0]["path"], "pkg/src/generated/skip.py")
+
     def test_empty_missing_bad_and_excluded(self):
         self.check("no_files", 0, "review_scope")
         self.check("missing_path", 0, "check_path", "missing", complete=False)

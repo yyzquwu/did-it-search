@@ -188,10 +188,10 @@ def _selected(rg, target, directory, glob, workspace=None):
                   *_prune(target.relative_to(base).parts)) & {target}
 
 
-def _workspace_walk(rg, root, target, hidden):
+def _workspace_walk(rg, root, target, hidden, *overrides):
     """Read parent rules within the workspace, including explicit re-inclusions."""
     parts = target.relative_to(root).parts
-    opts = ("--no-require-git", *_prune(parts))
+    opts = ("--no-require-git", *overrides, *_prune(parts))
     if hidden:
         return _files(rg, root, "--hidden", *opts)
     # Naming a hidden directory makes its ancestors visible, not its hidden children.
@@ -204,6 +204,58 @@ def _workspace_walk(rg, root, target, hidden):
         rules = Path(tmp) / "parents"
         rules.write_text("".join("!" + "/*" * i + "/\n" for i in depths), encoding="ascii")
         return _files(rg, root, *opts, "--ignore-file", str(rules))
+
+
+def _nested_inclusions(rg, outer, root, target, hidden, eligible):
+    """Replay ambiguous names when the outer Git walk prunes the entire nested repo."""
+    from .evidence_rules import _read_small, _regular, _stat
+
+    possible = _workspace_walk(rg, outer, target, hidden, "--no-ignore-vcs")
+    missing = {p for p in possible - eligible if p.is_relative_to(target)}
+    if not missing:
+        return set()
+    if len(missing) > 256:
+        raise _Incomplete("Too many ambiguous nested paths.")
+    # Ripgrep must combine ancestor .ignore rules with *only* the inner Git rules.
+    # Recreate just that hierarchy using empty files and bounded, regular rule files.
+    with TemporaryDirectory() as tmp:
+        tree, seen = Path(tmp), set()
+        for p in missing:
+            rg.remaining()
+            stub = tree / p.relative_to(outer)
+            stub.parent.mkdir(parents=True, exist_ok=True)
+            stub.touch()
+            for parent in p.parents:
+                if parent in seen or not parent.is_relative_to(outer):
+                    break
+                rg.remaining()
+                seen.add(parent)
+                dst = tree / parent.relative_to(outer)
+                rules = [".ignore", ".rgignore"]
+                if parent.is_relative_to(root):
+                    rules.append(".gitignore")
+                    git = parent / ".git"
+                    if meta := _stat(git):
+                        if not _regular(meta, stat.S_ISDIR):
+                            raise _Incomplete("Unsupported nested Git metadata.")
+                        (dst / ".git").mkdir(exist_ok=True)
+                        if info := _stat(git / "info"):
+                            if not _regular(info, stat.S_ISDIR):
+                                raise _Incomplete("Unsupported Git exclude directory.")
+                            rules.append(".git/info/exclude")
+                for name in rules:
+                    path = parent / name
+                    info = _stat(path)
+                    if info is None:
+                        continue
+                    data = _read_small(path, info)
+                    if data is None or len(data) > rg.left:
+                        raise _Incomplete("Cannot verify nested ignore rules within the search budget.")
+                    rg.left -= len(data)
+                    (dst / name).parent.mkdir(exist_ok=True)
+                    (dst / name).write_bytes(data)
+        found = _workspace_walk(rg, tree, tree / target.relative_to(outer), hidden)
+        return missing & {outer / p.relative_to(tree) for p in found}
 
 
 def _outer_allowed(rg, outer, target, eligible):
@@ -402,7 +454,7 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         scope = (_files(rg, target, "--no-require-git", *glob_args) if directory
                  else _selected(rg, target, False, glob, workspace))
         outer = None
-        if (root / ".git").exists():
+        if (scope or workspace is not None) and (root / ".git").exists():
             outer = next((p for p in reversed(root.parents)
                           if workspace is None or p.is_relative_to(workspace)
                           if (p / ".ignore").is_file() or (p / ".rgignore").is_file()), None)
@@ -413,7 +465,8 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
             # a nested repository via Git rules that stop at its boundary.
             eligible = _workspace_walk(rg, root, target, explicit)
             if outer is not None:
-                eligible |= _workspace_walk(rg, outer, target, explicit)
+                inherited = _workspace_walk(rg, outer, target, explicit)
+                eligible |= inherited or _nested_inclusions(rg, outer, root, target, explicit, eligible)
             eligible = {p for p in eligible if p.is_relative_to(target)}
             if explicit:
                 eligible &= scope
