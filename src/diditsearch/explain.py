@@ -400,6 +400,18 @@ def _skip(base, path, kind, *, is_dir=False) -> SkippedPath:
 def _sample(base, selected, skipped, binaries, remaining):
     # Group a wholly skipped subtree when it contains multiple ignored files or
     # starts at a dot directory where hidden filtering skipped its descendants.
+    # Reuse each directory's Path across siblings and both grouping passes.
+    parents = {}
+    depth = len(base.parts)
+
+    def ancestors(path):
+        while len(path.parts) > depth + 1:
+            key = path.parts[:-1]
+            if key not in parents:
+                parents[key] = path.parent
+            path = parents[key]
+            yield path
+
     dirs = {}
     if skipped:
         for path in selected:
@@ -407,9 +419,7 @@ def _sample(base, selected, skipped, binaries, remaining):
             if Path(path.name) in _CONTROL_NAMES:
                 continue
             kind = skipped.get(path)
-            for parent in path.parents:
-                if parent == base:
-                    break
+            for parent in ancestors(path):
                 size, prev = dirs.get(parent, (0, kind))
                 dirs[parent] = size + 1, kind if kind == prev else None
 
@@ -419,9 +429,7 @@ def _sample(base, selected, skipped, binaries, remaining):
         if Path(path.name) in _CONTROL_NAMES:
             continue
         representative = path
-        for parent in path.parents:
-            if parent == base:
-                break
+        for parent in ancestors(path):
             size, group = dirs[parent]
             if kind == group and (parent.name.startswith(".") if kind == "hidden" else size > 1):
                 representative = parent

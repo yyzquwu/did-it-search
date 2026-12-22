@@ -277,6 +277,18 @@ class ExplainTests(unittest.TestCase):
             self.assertTrue(report["coverage_complete"])
             self.assertEqual(report["skipped_paths"], expected)
 
+    def test_grouping_keeps_same_named_directories_separate_within_scope(self):
+        self.put("src/.gitignore", b"*.generated.ts\n")
+        for folder in ("one/lib", "two/lib"):
+            for name in ("a", "b"):
+                self.put(f"src/{folder}/{name}.generated.ts", b"needle")
+        self.put("src/two/lib/app.ts", b"other")
+        self.assertEqual(self.report("partial", 1, path="src")["skipped_paths"], [
+            self.skip("one", "ignored", True),
+            self.skip("two/lib/a.generated.ts", "ignored"),
+            self.skip("two/lib/b.generated.ts", "ignored"),
+        ])
+
     def test_a_subtree_with_searched_files_keeps_specific_ignored_examples(self):
         self.put(".gitignore", b"*.generated.ts\n")
         self.put("src/a.generated.ts", b"needle")
