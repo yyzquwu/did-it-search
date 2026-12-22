@@ -168,8 +168,8 @@ def _names(output):
     return {Path(name) for name in os.fsdecode(bytes(output)).split("\0") if name}
 
 
-def _files(rg, cwd, *args):
-    code, out, err = rg.run(cwd, *_LIST, *args, *_METADATA, "--", ".")
+def _files(rg, cwd, *args, paths=(".",)):
+    code, out, err = rg.run(cwd, *_LIST, *args, *_METADATA, "--", *paths)
     if err.startswith((b"error parsing glob", b"rg: error parsing glob")):
         raise ValueError("Invalid ripgrep glob.")
     if code not in (0, 1) or err:
@@ -296,6 +296,22 @@ def _parents(target, files):
     return parents
 
 
+def _positive_files(rg, target, eligible, glob):
+    # Naming a directory explicitly bypasses hidden filtering. Defer those
+    # candidates to the workspace walk, which can verify parent negations.
+    hidden = {p for p in _parents(target, eligible) - {target} if _hidden(p)}
+    pending = {p for p in eligible if not hidden.isdisjoint(p.parents)} if hidden else set()
+    parents = {p.parent for p in eligible - pending}
+    # List direct children of approved parents in batches. No ignored sibling
+    # tree can fill the output buffer before content search.
+    flags = ("--no-ignore", "--max-depth", "1", "--glob", glob)
+    limit = _ARG_LIMIT - _arg_size((*rg.command, *_LIST, *flags, *_METADATA, "--"))
+    named = set()
+    for batch in _batches(parents, target, limit):
+        named.update(_files(rg, target, *flags, paths=batch))
+    return eligible & named, pending
+
+
 def _restricted(rg, root, target, eligible, *flags):
     """Walk only directories leading to already eligible files."""
     if not eligible:
@@ -317,14 +333,13 @@ def _restricted(rg, root, target, eligible, *flags):
                     rule = "!/" + "/".join(map(_literal_glob, path.relative_to(root).parts)) + "/"
                     size += _arg_size(("--glob", rule)) + 2
                     if size > _ARG_LIMIT:
-                        if "--no-ignore" in flags:
-                            # This pass only selects names. Keep the exclusions that
-                            # fit and intersect one glob listing with known candidates.
-                            return eligible & _files(rg, root, *flags, *opts)
-                        # One reachable file can have thousands of ignored siblings.
-                        # Probe eligible paths directly using the same shared limits.
-                        return {file for file in sorted(eligible)
-                                if file in _files(rg, root, *flags, *_prune(file.relative_to(root).parts))}
+                        # Keep the root for inherited rules and negative globs.
+                        # Probe each parent once without descending into siblings.
+                        named = set()
+                        for folder in sorted({p.parent for p in eligible}):
+                            parts = folder.relative_to(root).parts
+                            named.update(_files(rg, root, *flags, *_prune(parts), "--max-depth", str(len(parts) + 1)))
+                        return eligible & named
                     opts.extend(("--glob", rule))
     return eligible & _files(rg, root, *flags, *opts)
 
@@ -489,7 +504,7 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         base = target if directory else target.parent
         root = _walk_root(base, workspace)
         glob_args = ("--glob", glob) if glob is not None else ()
-        explicit = not directory or bool(glob and not glob.startswith("!"))
+        explicit = not directory or bool(glob and not glob.startswith(("!", "#") if workspace else "!"))
         scope = set()
         if not directory:
             scope = _selected(rg, target, False, glob, workspace)
@@ -508,14 +523,10 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
             eligible, incomplete = _workspace_paths(rg, root, outer, target, explicit, positive)
             if not directory:
                 eligible &= scope
+            elif positive:
+                eligible, pending = _positive_files(rg, target, eligible, positive)
             elif glob:
-                # Apply the glob relative to the target without walking subtrees
-                # excluded by parent rules or interpreting their ignore files.
-                flags = ("--no-ignore",) if positive else ("--no-ignore", "--hidden")
-                named = _restricted(rg, target, target, eligible, *flags, *glob_args)
-                if positive:
-                    pending = eligible - named
-                eligible = named
+                eligible = _restricted(rg, target, target, eligible, "--no-ignore", "--hidden", *glob_args)
             if directory:
                 scope |= eligible
         elif scope and (explicit or root != target):
@@ -534,10 +545,9 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
 
         def batches():
             nonlocal incomplete
-            # A positive glob already selects matching dotfiles. Only a hidden
-            # parent (or a comment glob) can hide other names from --no-ignore.
+            # A positive glob already selects matching dotfiles in visible folders.
             yield from _batches(eligible, base, limit)
-            if pending and (glob.startswith("#") or any(_hidden(p) for p in _parents(target, pending) - {target})):
+            if pending:
                 recovered, partial = _workspace_paths(rg, root, outer, target, False, glob)
                 incomplete |= partial
                 recovered &= pending

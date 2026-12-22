@@ -291,6 +291,26 @@ class AgentTests(unittest.TestCase):
             result = self.check("matched", 1, "report_match", "src", "caller.py")
         self.assertEqual(result["matching_paths"], ["src/caller.py"])
 
+    def test_large_ignored_siblings_do_not_spend_the_glob_search_budget(self):
+        self.put(".gitignore", "src/cache-*/\n")
+        self.put("src/caller.py")
+        for i in range(24):
+            self.put(f"src/cache-generated-directory-with-a-long-name-{i:02}/caller.py", "decoy")
+        with patch("diditsearch.explain._ARG_LIMIT", 1200), patch("diditsearch.explain._OUTPUT_LIMIT", 180):
+            result = self.check("matched", 1, "report_match", "src", "caller.py", complete=False)
+        self.assertEqual(result["matching_paths"], ["src/caller.py"])
+
+    def test_directory_batches_preserve_relative_globs_and_hidden_exclusions(self):
+        self.put(".gitignore", "src/cache-*/\n")
+        self.put("src/lib/caller.py")
+        self.put("src/.other/caller.py", "decoy")
+        for i in range(32):
+            self.put(f"src/cache-generated-directory-with-a-long-name-{i}/caller.py", "decoy")
+            self.put(f"src/module-{i}/lib/caller.py", "decoy")
+        with patch("diditsearch.explain._ARG_LIMIT", 1200), patch("diditsearch.explain._PROCESS_LIMIT", 12):
+            result = self.check("matched", 1, "report_match", "src", "lib/*.py")
+        self.assertEqual(result["matching_paths"], ["src/lib/caller.py"])
+
     @unittest.skipIf(os.name == "nt", "Windows normalizes trailing spaces in directory names")
     def test_trailing_space_in_an_empty_sibling_does_not_prune_a_match(self):
         self.put(".git/HEAD", "ref: refs/heads/main")
