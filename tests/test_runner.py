@@ -1,4 +1,5 @@
 import os
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -6,6 +7,7 @@ from tempfile import TemporaryDirectory
 from types import ModuleType
 from unittest.mock import Mock, patch
 
+from diditsearch import runner
 from diditsearch.fixtures import Case
 from diditsearch.runner import run_checks
 
@@ -113,6 +115,58 @@ class RunnerTests(unittest.TestCase):
                 report = run_checks([case], argv, timeout=timeout)
                 self.assertEqual(report["errors"], 1)
                 self.assertIn("finite positive", report["cases"][0]["detail"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows working directory handles")
+    def test_cwd_release_retries_sharing_violation_and_closes_handle(self):
+        busy = OSError(0, "sharing violation", None, 32)
+        with (patch("_winapi.CreateFile", side_effect=[busy, 123]) as probe,
+              patch("_winapi.CloseHandle") as close,
+              patch("time.monotonic", return_value=0), patch("time.sleep")):
+            runner._wait_for_cwd_release(self.root)
+        self.assertEqual(probe.call_count, 2)
+        probe.assert_called_with(str(self.root), 0x10000, 7, 0, runner._winapi.OPEN_EXISTING, 0x02000000, 0)
+        close.assert_called_once_with(123)
+
+    @unittest.skipUnless(os.name == "nt", "Windows working directory handles")
+    def test_cwd_release_stops_at_deadline(self):
+        busy = OSError(0, "sharing violation", None, 32)
+        with (patch("_winapi.CreateFile", side_effect=busy) as probe,
+              patch("time.monotonic", side_effect=[0, 10]), patch("time.sleep") as sleep):
+            runner._wait_for_cwd_release(self.root)
+        probe.assert_called_once()
+        sleep.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt", "Windows working directory handles")
+    def test_cwd_release_does_not_wait_on_access_denied(self):
+        denied = OSError(0, "access denied", None, 5)
+        with (patch("_winapi.CreateFile", side_effect=[denied]) as probe,
+              patch("time.sleep") as sleep):
+            runner._wait_for_cwd_release(self.root)
+        probe.assert_called_once()
+        sleep.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt", "Windows process tree cleanup")
+    def test_adapter_timeout_reaps_child_before_cwd_check_even_if_taskkill_fails(self):
+        case = self.case()
+        argv = self.adapter("pass")
+        for failure in (None, subprocess.TimeoutExpired("taskkill", 1), FileNotFoundError()):
+            with (self.subTest(failure=failure), patch.object(subprocess, "Popen") as popen,
+                  patch.object(subprocess, "run", side_effect=failure) as taskkill,
+                  patch.object(runner, "_wait_for_cwd_release") as release):
+                process = popen.return_value.__enter__.return_value
+                process.pid = 1234
+                process.wait.side_effect = [subprocess.TimeoutExpired(argv, 1), 1]
+
+                def check_reaped(root):
+                    process.kill.assert_called_once()
+                    self.assertEqual(process.wait.call_count, 2)
+
+                release.side_effect = check_reaped
+                report = run_checks([case], argv, timeout=1)
+                self.assertIn("Adapter timeout", report["cases"][0]["detail"])
+                taskkill.assert_called_once()
+                self.assertTrue(0 < taskkill.call_args.kwargs["timeout"] < float("inf"))
+                release.assert_called_once_with(case.root)
 
     def test_command_resolution_and_configuration_error(self):
         case = self.case()

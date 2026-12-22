@@ -5,8 +5,13 @@ import math
 import os
 import signal
 import subprocess
+import time
+from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryFile
+
+if os.name == "nt":
+    import _winapi
 
 _STATUSES = {"matched", "no_match", "missing_path", "no_files", "partial"}
 _DIAGNOSTIC_LIMIT = 400
@@ -75,6 +80,23 @@ def _fields(result, error):
     return status, detail, sorted(set(skipped)), evidence
 
 
+def _wait_for_cwd_release(root):
+    # Windows can retain a child's CWD lock briefly after the launcher exits.
+    deadline = time.monotonic() + 1
+    while True:
+        try:
+            # Ask for DELETE access with all sharing enabled and no delete-on-close.
+            handle = _winapi.CreateFile(str(root), 0x10000, 7, 0,
+                                        _winapi.OPEN_EXISTING, 0x02000000, 0)
+            _winapi.CloseHandle(handle)
+            return
+        except OSError as exc:
+            remaining = deadline - time.monotonic()
+            if getattr(exc, "winerror", None) != 32 or remaining <= 0:
+                return
+            time.sleep(min(0.01, remaining))
+
+
 def _adapter_result(case, argv, timeout, env):
     request = {key: case.request[key] for key in ("pattern", "path", "glob") if key in case.request}
     try:
@@ -95,9 +117,11 @@ def _adapter_result(case, argv, timeout, env):
                     # A Windows venv launcher starts a second Python process. Terminate
                     # its tree before removing the per-case working directory.
                     if os.name == "nt":
-                        kill = Path(os.environ["SystemRoot"], "System32", "taskkill.exe")
-                        subprocess.run([str(kill), "/PID", str(process.pid), "/T", "/F"],
-                                       capture_output=True)
+                        with suppress(KeyError, OSError, subprocess.TimeoutExpired):
+                            kill = Path(os.environ["SystemRoot"], "System32", "taskkill.exe")
+                            subprocess.run([str(kill), "/PID", str(process.pid), "/T", "/F"],
+                                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                           stderr=subprocess.DEVNULL, timeout=3)
                     else:
                         try:
                             os.killpg(process.pid, signal.SIGKILL)
@@ -105,6 +129,8 @@ def _adapter_result(case, argv, timeout, env):
                             pass
                     process.kill()
                     process.wait()
+                    if os.name == "nt":
+                        _wait_for_cwd_release(case.root)
                     raise _AdapterError(f"Adapter timeout after {timeout:g}s{_diagnostic(stderr)}") from exc
             if process.returncode:
                 raise _AdapterError(f"Adapter exited with code {process.returncode}{_diagnostic(stderr)}")
