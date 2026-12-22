@@ -128,7 +128,7 @@ def _path(path):
     return path.resolve(strict=True)
 
 
-def _walk_root(directory):
+def _walk_root(directory, workspace=None):
     # Start above applicable ignore rules so an explicit path cannot bypass an ignored parent.
     root = directory
     for parent in (directory, *directory.parents):
@@ -136,6 +136,8 @@ def _walk_root(directory):
             return parent
         if any((parent / name).exists() for name in _IGNORE_MARKERS):
             root = parent
+        if parent == workspace:
+            break
     return root
 
 
@@ -173,13 +175,13 @@ def _files(rg, cwd, *args):
     return {cwd / name for name in _names(out)}
 
 
-def _selected(rg, target, directory, glob):
+def _selected(rg, target, directory, glob, workspace=None):
     glob_args = ("--glob", glob) if glob is not None else ()
     if directory:
         return _files(rg, target, "--no-ignore", *glob_args)
     if glob is None:
         return {target}
-    cwd = Path.cwd().resolve()
+    cwd = workspace or Path.cwd().resolve()
     base = cwd if target.is_relative_to(cwd) else target.parent
     return _files(rg, base, "--no-ignore", "--hidden", *glob_args,
                   *_prune(target.relative_to(base).parts)) & {target}
@@ -346,7 +348,7 @@ def explain(pattern, path=".", glob=None, *, timeout=5.0) -> ExplainReport:
     return _explain(pattern, path, glob, timeout=timeout, executable=_rg_path())
 
 
-def _explain(pattern, path, glob, *, timeout, executable):
+def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matches=None):
     started = time.monotonic()
     matched = False
     searched = ignored = hidden = binary = 0
@@ -362,19 +364,24 @@ def _explain(pattern, path, glob, *, timeout, executable):
         if not math.isfinite(timeout) or timeout < 0:
             raise ValueError("Timeout must be a finite nonnegative number of seconds.")
         target = _path(path)
+        if workspace is not None and not target.is_relative_to(workspace):
+            raise ValueError("Search path is outside the workspace.")
         directory = target.is_dir()
         if not directory and not target.is_file():
             raise ValueError("Search path must be a regular file or directory.")
         if Path(".git") in map(Path, target.parts):
             return _result("no_files", "Git metadata is outside the search scope.", 0, coverage_complete=True)
         rg = _Ripgrep(started + timeout, executable)
+        if workspace is not None:
+            # Walk applicable rules inside the workspace explicitly, independent of the host cwd.
+            rg.command += ("--no-ignore-parent", "--no-ignore-global")
         base = target if directory else target.parent
-        root = _walk_root(base)
+        root = _walk_root(base, workspace)
         # Let ripgrep resolve hidden entries and explicit ignore negations together.
         # Running from the requested directory also honors an explicitly named dot-directory.
         glob_args = ("--glob", glob) if glob is not None else ()
         scope = (_files(rg, target, "--no-require-git", *glob_args) if directory
-                 else _selected(rg, target, False, glob))
+                 else _selected(rg, target, False, glob, workspace))
         eligible = scope
         if scope and (not directory or root != target or (glob and not glob.startswith("!"))):
             # A positive glob or an explicit target can override an ignore. Require
@@ -386,6 +393,7 @@ def _explain(pattern, path, glob, *, timeout, executable):
         # can still exclude the entire repository from a parent directory.
         if eligible and (root / ".git").exists():
             outer = next((p for p in reversed(root.parents)
+                          if workspace is None or p.is_relative_to(workspace)
                           if (p / ".ignore").is_file() or (p / ".rgignore").is_file()), None)
             if outer is not None:
                 eligible = _outer_allowed(rg, outer, target, eligible)
@@ -407,7 +415,10 @@ def _explain(pattern, path, glob, *, timeout, executable):
             paths = [name for name in batch if Path(name) in text]
             if paths:
                 code, out, err = rg.run(base, *_SCAN, "--files-with-matches", *literal, "--", *paths)
-                matched |= bool(_names(out))
+                hits = _names(out)
+                matched |= bool(hits)
+                if matches is not None and hits:
+                    matches.extend(base / p for p in nsmallest(_EXAMPLE_LIMIT - len(matches), hits))
                 searched += len(paths)
                 incomplete |= code not in (0, 1) or bool(err)
         if incomplete:
@@ -448,7 +459,7 @@ def _explain(pattern, path, glob, *, timeout, executable):
     except (ValueError, TypeError) as exc:
         return _result("error", str(exc), skipped_paths=examples)
 
-    if not extra_detail and any(item["kind"] == "ignored" for item in examples):
+    if workspace is None and not extra_detail and any(item["kind"] == "ignored" for item in examples):
         try:
             _attribute(rg, root, base, examples)
         except (_Incomplete, OSError):

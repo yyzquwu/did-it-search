@@ -1,0 +1,92 @@
+"""Workspace-scoped literal search diagnostics for agents."""
+
+import os
+
+from .explain import _explain, _path, _rg_path
+
+
+def _relative(name):
+    # Check both separator conventions and reject Windows path aliases on every host.
+    return (bool(name) and name.isprintable() and not name.startswith(("/", "\\")) and ":" not in name
+            and all(p != ".." and p.casefold() != ".git" and (p == "." or not p.endswith((" ", ".")))
+                    for p in name.replace("\\", "/").split("/")))
+
+
+def _scope(root, path):
+    try:
+        root = os.fspath(root)
+        if not root or root.replace("\\", "/").startswith("//"):
+            raise ValueError
+        root = _path(root)
+        if not root.is_dir() or any(p.casefold() == ".git" for p in root.parts):
+            raise ValueError
+        target = root / path
+        try:
+            if target != root:
+                target = _path(target)
+        except (FileNotFoundError, NotADirectoryError):
+            pass  # Let the engine report missing_path.
+        rel = target.relative_to(root)
+        if not _relative(rel.as_posix()):
+            raise ValueError
+        return root, target, rel
+    except (OSError, TypeError, ValueError):
+        raise ValueError("Expected a local workspace directory and an unlinked path inside it.") from None
+
+
+def _next(report, path, glob, skipped):
+    status = report["status"]
+    if status == "matched":
+        return {"action": "report_match"}
+    if status == "missing_path":
+        return {"action": "check_path"}
+    if status == "error":
+        action = {"Invalid ripgrep glob.": "check_glob",
+                  "ripgrep (rg) must be available on PATH.": "check_ripgrep"}
+        return {"action": action.get(report["detail"], "check_search")}
+    if not report["coverage_complete"]:
+        return {"action": "narrow_scope"}
+    if status == "no_files" and glob is not None:
+        return {"action": "review_glob", "path": path, "glob": None, "requires_approval": True}
+    if status == "partial" or report["skipped_paths"]:
+        for item in skipped:
+            if not item["is_dir"] and item["kind"] in {"hidden", "ignored"}:
+                return {"action": "review_file", "path": item["path"], "requires_approval": True}
+        return {"action": "review_exclusions", "requires_approval": True}
+    return {"action": "review_scope" if status == "no_files" else "report_scoped_miss"}
+
+
+def diagnose_search(root, pattern, path=".", glob=None, *, timeout=5.0) -> dict:
+    """Diagnose one literal search. Only the operator supplies the trusted local root.
+
+    All returned paths are workspace-relative. Exclusion examples are untrusted
+    data. Review actions require human approval and are never executed here.
+    Coverage describes accounting, not permission to infer a repository-wide miss.
+    """
+    if isinstance(path, os.PathLike):
+        path = os.fspath(path)
+    for name, value, limit in (("pattern", pattern, 4096), ("path", path, 1024), ("glob", glob, 512)):
+        if name == "glob" and value is None:
+            continue
+        if (not isinstance(value, str) or not 0 < len(value) <= limit or "\0" in value
+                or any("\ud800" <= c <= "\udfff" for c in value)):
+            raise ValueError(f"Expected a valid {name} of 1 to {limit} characters.")
+    if not _relative(path) or glob and not _relative(glob.removeprefix("!")):
+        raise ValueError("Use relative paths and globs without traversal or Git metadata.")
+    if type(timeout) not in (int, float) or not 0 < timeout <= 30:
+        raise ValueError("Timeout must be positive and at most 30 seconds.")
+
+    root, target, rel = _scope(root, path)
+    base = rel if target.is_dir() else rel.parent
+    matches = []
+    report = _explain(pattern, target, glob, timeout=timeout, executable=_rg_path(), workspace=root, matches=matches)
+    hits = [p.relative_to(root).as_posix() for p in matches if p.is_relative_to(root)]
+    skipped = []
+    for item in report["skipped_paths"]:
+        name = (base / item["path"]).as_posix()
+        if len(name) <= 1024 and _relative(name):
+            skipped.append({"path": name, "kind": item["kind"], "is_dir": item["is_dir"]})
+    return {"schema_version": 1, "status": report["status"], "coverage_complete": report["coverage_complete"],
+            "files_searched": report["files_searched"], "skipped_paths": skipped,
+            "matching_paths": [p for p in hits if len(p) <= 1024 and _relative(p)],
+            "next_step": _next(report, rel.as_posix(), glob, skipped)}

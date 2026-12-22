@@ -15,8 +15,12 @@ license-files = ["LICENSE"]
 [project.urls]
 Repository = "https://github.com/yyzquwu/did-it-search"
 
+[project.optional-dependencies]
+mcp = ["mcp>=1.26,<2"]
+
 [project.scripts]
 did-it-search = "diditsearch.cli:main"
+did-it-search-agent = "diditsearch.agent_cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

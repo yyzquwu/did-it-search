@@ -1,0 +1,163 @@
+import json
+import os
+import shutil
+import unittest
+from contextlib import chdir
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from diditsearch.agent import diagnose_search
+from diditsearch.explain import _explain, _Ripgrep
+
+
+class AgentTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve() / "workspace"
+        self.root.mkdir()
+
+    def put(self, name, data="needle"):
+        file = self.root / name
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_bytes(data.encode())
+        return file
+
+    def test_invalid_inputs_never_search(self):
+        bad = {"pattern": ["", None, 42, "x\0", "\ud800", "p" * 4097],
+               "path": ["", 1, None, "a\0b", "p" * 1025, "dir/../x", r"a\..\x", "/root",
+                        r"\x", r"C:\x", "C:x", r"\\host\share", "f:stream", ".git", "a/.GiT./x"],
+               "glob": ["", 1, "g" * 513, "../x", "!/abs", r"C:\x", "**/.git/*", "x\0"],
+               "timeout": [0, -1, True, None, "5", 31, float("nan"), float("inf")],
+               "root": [None, "", self.root / "missing", self.put("file"), r"\\host\share"]}
+        with patch("diditsearch.agent._explain") as search:
+            for key, values in bad.items():
+                for value in values:
+                    with self.subTest(key=key, value=repr(value)[:30]), self.assertRaises(ValueError) as err:
+                        diagnose_search(**{"root": self.root, "pattern": "needle", key: value})
+                    self.assertNotIn(str(self.root), str(err.exception))
+            search.assert_not_called()
+
+    def test_private_details_and_unsafe_evidence_are_not_returned(self):
+        secret = f"{self.root} private stderr and rule"
+        report = dict(status="error", files_searched=None, coverage_complete=False, detail=secret,
+                      skipped_paths=[dict(path=p, kind="ignored", is_dir=False, rule={"pattern": secret})
+                                     for p in ["safe.txt", "../outside", str(self.root / "file")]])
+        with patch("diditsearch.agent._explain", return_value=report):
+            result = diagnose_search(self.root, "needle")
+        self.assertEqual(result["next_step"], {"action": "check_search"})
+        self.assertEqual(result["skipped_paths"], [{"path": "safe.txt", "kind": "ignored", "is_dir": False}])
+        self.assertNotIn("private", json.dumps(result))
+
+    def test_missing_executable(self):
+        with patch("diditsearch.agent._rg_path", return_value=None):
+            result = diagnose_search(self.root, "needle")
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["next_step"], {"action": "check_ripgrep"})
+
+    def check(self, status, count, action, path=".", glob=None, pattern="needle", complete=True, **opts):
+        if not shutil.which("rg"):
+            self.skipTest("ripgrep is unavailable")
+        result = diagnose_search(self.root, pattern, path, glob, **opts)
+        self.assertEqual(set(result), {"schema_version", "status", "coverage_complete", "files_searched",
+                                       "matching_paths", "skipped_paths", "next_step"})
+        self.assertEqual((result["schema_version"], result["status"], result["files_searched"],
+                          result["coverage_complete"], result["next_step"]["action"]),
+                         (1, status, count, complete, action), result)
+        self.assertEqual(json.loads(json.dumps(result)), result)
+        self.assertNotIn(self.root.as_posix(), json.dumps(result).replace("\\\\", "/"))
+        return result
+
+    def test_literal_match_and_scoped_miss(self):
+        self.put("src/a.py", "-needle[.]\nprivate text")
+        self.put("src/empty.py", "")
+        self.put(".git/config", "needle")
+        result = self.check("matched", 2, "report_match", pattern="-needle[.]\nprivate")
+        self.assertEqual(result["matching_paths"], ["src/a.py"])
+        self.assertNotIn("needle", json.dumps(result))
+        self.check("no_match", 2, "report_scoped_miss", pattern="Needle")
+        self.check("no_match", 2, "report_scoped_miss", pattern="-needle.", glob="*.py")
+
+    def test_matching_paths_use_existing_search_and_cap_examples(self):
+        for i in range(5):
+            self.put(f"lib/{i}.py", "needle private text")
+        self.put("lib/.ignore", "0.py\n")
+        result = self.check("matched", 4, "report_match", "lib", "*.py")
+        self.assertEqual(result["matching_paths"], ["lib/1.py", "lib/2.py", "lib/3.py"])
+        self.assertNotIn("private", json.dumps(result))
+        self.assertEqual(result["skipped_paths"][0]["path"], "lib/0.py")
+
+    def test_nested_repository_keeps_workspace_ignore_rules(self):
+        self.put("pkg/.git/HEAD", "ref: refs/heads/main")
+        self.put("pkg/src/item.py")
+        self.put(".ignore", "pkg/\n")
+        self.check("partial", 0, "review_file", "pkg/src/item.py")
+        self.put(".ignore", "")
+        self.put("pkg/.gitignore", "src/\n")
+        self.check("partial", 0, "review_file", "pkg/src")
+
+    def test_empty_missing_bad_and_excluded(self):
+        self.check("no_files", 0, "review_scope")
+        self.check("missing_path", 0, "check_path", "missing", complete=False)
+        self.put("src/item.js")
+        self.check("error", None, "check_glob", glob="[", complete=False)
+        for path in ("src", "src/item.js"):
+            with patch("diditsearch.agent._explain", wraps=_explain) as search:
+                result = self.check("no_files", 0, "review_glob", path, "*.py")
+                search.assert_called_once()
+                self.assertEqual(search.call_args.args, ("needle", self.root / path, "*.py"))
+            self.assertEqual(result["next_step"], dict(action="review_glob", path=path,
+                                                       glob=None, requires_approval=True))
+        self.assertEqual(result["skipped_paths"], [dict(path=path, kind="excluded", is_dir=False)])
+
+    def test_ignored_glob_and_explicit_path_remain_excluded(self):
+        self.put(".gitignore", "src/ignored.py\n")
+        self.put("src/ignored.py")
+        self.put("src/visible.py", "other")
+        for path, count in [("src", 1), ("src/ignored.py", 0)]:
+            result = self.check("partial", count, "review_file", path, "*.py")
+            self.assertEqual(result["skipped_paths"], [dict(path="src/ignored.py", kind="ignored", is_dir=False)])
+            self.assertEqual(result["next_step"], dict(action="review_file", path="src/ignored.py",
+                                                       requires_approval=True))
+
+    def test_hidden_binary_and_directory_examples(self):
+        self.put("src/.hidden")
+        self.put("src/visible", "other")
+        result = self.check("no_match", 1, "review_file", "src")
+        self.assertEqual(result["next_step"]["path"], "src/.hidden")
+        self.put("other/.cache/file")
+        self.put("other/data.bin", "\0needle")
+        result = self.check("partial", 0, "review_exclusions", "other")
+        self.assertEqual(result["skipped_paths"], [dict(path="other/.cache", kind="hidden", is_dir=True),
+                                                   dict(path="other/data.bin", kind="binary", is_dir=False)])
+
+    def test_incomplete_accounting_preserves_status(self):
+        self.put("visible")
+        self.check("partial", None, "narrow_scope", timeout=1e-10, complete=False)
+        with patch("diditsearch.explain._PROCESS_LIMIT", 4):
+            self.check("matched", 1, "report_match", complete=False)
+            self.check("no_match", 1, "narrow_scope", pattern="absent", complete=False)
+
+    def test_ancestor_rules_and_cwd_cannot_expand_workspace(self):
+        self.put("src/target.py")
+        (self.root.parent / ".ignore").write_text("workspace/\n")
+        with chdir(self.root.parent), patch.object(_Ripgrep, "run", autospec=True, side_effect=_Ripgrep.run) as run:
+            self.check("matched", 1, "report_match", "src/target.py", "src/*.py")
+            self.check("matched", 1, "report_match")
+            for call in run.call_args_list:
+                self.assertTrue(call.args[1].is_relative_to(self.root))
+
+    def test_link_and_descendants(self):
+        outside = self.root.parent / "outside"
+        outside.mkdir()
+        (outside / "secret").write_text("needle")
+        link = self.root / "link"
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(outside), str(link))
+        else:
+            link.symlink_to(outside, target_is_directory=True)
+        for root, path in [(self.root, "link/secret"), (self.root, "link"), (link, ".")]:
+            with self.assertRaises(ValueError):
+                diagnose_search(root, "needle", path)
+        self.put("visible", "other")
+        self.check("no_match", 1, "report_scoped_miss")
