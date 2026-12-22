@@ -128,6 +128,8 @@ For CI, replace the example with your own adapter after installing the kit.
 
 A check exits `0` when every case agrees with the answer key, `1` for a mismatch and `2` for an error, malformed response or timeout.
 
+After a timeout on Windows, the runner allows up to three seconds for `taskkill` and one second for the working directory lock to clear, but cleanup can still fail.
+
 ## Replay the Pi glob fix
 
 Pi's grep tool once missed `repo/migrations/main/a.js` when asked to search under `repo` with the glob `migrations/main/*.js`. I paired that case with a decoy whose only hit was under `repo/nested/migrations/main/`. A correct fix has to leave the decoy out.
