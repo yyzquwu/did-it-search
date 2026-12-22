@@ -193,37 +193,48 @@ def _hidden(path):
     return path.name.startswith(".") or (os.name == "nt" and path.stat().st_file_attributes & stat.FILE_ATTRIBUTE_HIDDEN)
 
 
-def _workspace_walk(rg, root, target, hidden, glob=None):
+def _workspace_walk(rg, root, target, hidden, glob=None, candidates=None):
     """Read parent rules within the workspace, including explicit re-inclusions."""
     parts = target.relative_to(root).parts
-    opts = ("--no-require-git", *_prune(parts))
+    opts = ("--no-require-git",)
     if hidden:
         # A positive glob overrides ignore rules. Keep this eligibility check independent.
-        return _files(rg, root, "--hidden", *opts)
-    # A basename glob applies at any depth. Anchor path globs at the requested directory.
-    if glob and not glob.startswith("#") and "/" in glob and parts:
-        glob = "/" + "/".join((*map(_literal_glob, parts), glob))
+        return _files(rg, root, "--hidden", *opts, *_prune(parts))
+    # Exclusions apply below the target, never to the target or its ancestors.
+    if parts and glob and not glob.startswith("#"):
+        prefix = "/" + "/".join(map(_literal_glob, parts)) + "/"
+        if glob.startswith("!"):
+            glob = "!" + prefix + ("" if "/" in glob.removesuffix("/") else "**/") + glob[1:]
+        elif "/" in glob:
+            glob = prefix + glob
     if glob:
         opts = ("--glob", glob, *opts)
+
+    def walk(*extra):
+        if candidates is not None:
+            return _restricted(rg, root, target, candidates, *opts, *extra)
+        return _files(rg, root, *opts, *extra, *_prune(parts))
+
     # Naming a hidden directory makes its ancestors visible, not its hidden children.
     # These low-priority rules contain only depths, never workspace names or contents.
     depths = [i for i in range(1, len(parts) + 1) if _hidden(root.joinpath(*parts[:i]))]
     if not depths:
-        return _files(rg, root, *opts)
+        return walk()
     with TemporaryDirectory() as tmp:
         rules = Path(tmp) / "parents"
         rules.write_text("".join("!" + "/*" * i + "/\n" for i in depths), encoding="ascii")
-        return _files(rg, root, *opts, "--ignore-file", str(rules))
+        return walk("--ignore-file", str(rules))
 
 
-def _nested_inclusions(rg, outer, root, target, hidden, eligible, glob):
+def _nested_inclusions(rg, outer, root, target, hidden, eligible, glob, possible):
     """Replay ambiguous names when the outer Git walk prunes the entire nested repo."""
     from .evidence_rules import _read_small, _regular, _stat
 
     # Inventory names without interpreting rules yet. An inner .gitignore may
     # unhide a file, or prune a whole directory before its rules should be read.
-    glob_args = ("--glob", glob) if glob else ()
-    possible = _files(rg, target, "--no-ignore", "--hidden", *glob_args) if target.is_dir() else {target}
+    if possible is None:
+        glob_args = ("--glob", glob) if glob else ()
+        possible = _files(rg, target, "--no-ignore", "--hidden", *glob_args) if target.is_dir() else {target}
     missing = possible - eligible
     if not missing:
         return set()
@@ -271,15 +282,15 @@ def _nested_inclusions(rg, outer, root, target, hidden, eligible, glob):
         return missing & {outer / p.relative_to(tree) for p in found}
 
 
-def _workspace_paths(rg, root, outer, target, hidden, glob=None):
+def _workspace_paths(rg, root, outer, target, hidden, glob=None, candidates=None):
     # A child-only walk loses parent negations. A parent-only walk may prune
     # a nested repository via Git rules that stop at its boundary.
-    eligible = _workspace_walk(rg, root, target, hidden, glob)
+    eligible = _workspace_walk(rg, root, target, hidden, glob, candidates)
     incomplete = False
     if outer is not None:
-        inherited = _workspace_walk(rg, outer, target, hidden, glob)
+        inherited = _workspace_walk(rg, outer, target, hidden, glob, candidates)
         try:
-            eligible |= inherited or _nested_inclusions(rg, outer, root, target, hidden, eligible, glob)
+            eligible |= inherited or _nested_inclusions(rg, outer, root, target, hidden, eligible, glob, candidates)
         except (OSError, _Incomplete):
             # Still search verified files. A miss cannot be conclusive.
             incomplete = True
@@ -333,7 +344,7 @@ def _restricted(rg, root, target, eligible, *flags):
                     rule = "!/" + "/".join(map(_literal_glob, path.relative_to(root).parts)) + "/"
                     size += _arg_size(("--glob", rule)) + 2
                     if size > _ARG_LIMIT:
-                        # Keep the root for inherited rules and negative globs.
+                        # Keep the root for inherited rules.
                         # Probe each parent once without descending into siblings.
                         named = set()
                         for folder in sorted({p.parent for p in eligible}):
@@ -508,7 +519,7 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         scope = set()
         if not directory:
             scope = _selected(rg, target, False, glob, workspace)
-        elif workspace is None or root == target:
+        elif workspace is None:
             scope = _files(rg, target, "--no-require-git", *glob_args)
         outer = None
         if (scope or workspace is not None) and (root / ".git").exists():
@@ -518,16 +529,13 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         incomplete = False
         pending = set()
         eligible = scope
-        if workspace is not None and (root != target or outer is not None):
-            positive = glob if directory and explicit else None
-            eligible, incomplete = _workspace_paths(rg, root, outer, target, explicit, positive)
+        if workspace is not None:
+            eligible, incomplete = _workspace_paths(rg, root, outer, target, explicit, glob if directory else None)
             if not directory:
                 eligible &= scope
-            elif positive:
-                eligible, pending = _positive_files(rg, target, eligible, positive)
-            elif glob:
-                eligible = _restricted(rg, target, target, eligible, "--no-ignore", "--hidden", *glob_args)
-            if directory:
+            else:
+                if explicit:
+                    eligible, pending = _positive_files(rg, target, eligible, glob)
                 scope |= eligible
         elif scope and (explicit or root != target):
             # A positive glob or an explicit target can override an ignore. Require
@@ -548,7 +556,7 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
             # A positive glob already selects matching dotfiles in visible folders.
             yield from _batches(eligible, base, limit)
             if pending:
-                recovered, partial = _workspace_paths(rg, root, outer, target, False, glob)
+                recovered, partial = _workspace_paths(rg, root, outer, target, False, glob, pending)
                 incomplete |= partial
                 recovered &= pending
                 if recovered and outer is not None:

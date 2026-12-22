@@ -311,6 +311,35 @@ class AgentTests(unittest.TestCase):
             result = self.check("matched", 1, "report_match", "src", "lib/*.py")
         self.assertEqual(result["matching_paths"], ["src/lib/caller.py"])
 
+    def test_negative_glob_filters_before_enumerating_sibling_trees(self):
+        self.put(".gitignore", "src/cache-*/\n")
+        self.put("src/caller.py")
+        for i in range(32):
+            self.put(f"src/cache-generated-directory-with-a-long-name-{i}/caller.py", "decoy")
+            self.put(f"src/mod{i}/other.js")
+        with patch("diditsearch.explain._ARG_LIMIT", 1200), patch("diditsearch.explain._PROCESS_LIMIT", 12):
+            result = self.check("matched", 1, "report_match", "src", "!*.js")
+        self.assertEqual(result["matching_paths"], ["src/caller.py"])
+
+    def test_negative_globs_apply_below_the_target(self):
+        self.put(".ignore", "")
+        self.put("src[1]/lib/one.py")
+        self.put("src[1]/deep/lib/two.py")
+        self.put("src[1]/deep/main.py", "other")
+        self.check("matched", 2, "report_match", "src[1]", "!lib/one.py")
+        self.check("no_match", 1, "report_scoped_miss", "src[1]", "!lib/")
+        self.check("matched", 3, "report_match", "src[1]", "!src*/")
+
+    def test_glob_reaches_hidden_caller_without_loading_ignored_rules(self):
+        self.put(".gitignore", "src/.cache/\n")
+        self.put("src/.github/workflow.yml")
+        self.put("src/.cache/.ignore", "{bad\n")
+        self.put("src/.cache/decoy.yml")
+        for path in ("src", "."):
+            with self.subTest(path=path):
+                result = self.check("matched", 1 if path == "src" else 2, "report_match", path, "*")
+                self.assertEqual(result["matching_paths"], ["src/.github/workflow.yml"])
+
     @unittest.skipIf(os.name == "nt", "Windows normalizes trailing spaces in directory names")
     def test_trailing_space_in_an_empty_sibling_does_not_prune_a_match(self):
         self.put(".git/HEAD", "ref: refs/heads/main")
