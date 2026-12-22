@@ -150,14 +150,30 @@ class AgentTests(unittest.TestCase):
         self.put(".ignore", "!pkg/src/.extra/\n!pkg/src/generated/\n")
         self.put("pkg/.git/HEAD", "ref: refs/heads/main")
         self.put("pkg/src/.gitignore", "generated/\n")
-        self.put("pkg/src/generated/.gitignore", "skip.py\n")
+        self.put("pkg/src/generated/.gitignore", "skip.py\n!.hit\n")
+        self.put("pkg/src/generated/.hit")
         self.put("pkg/src/generated/skip.py", "decoy")
         self.put("pkg/src/generated/app.py")
         self.put("pkg/src/.extra/item.py")
         self.put("pkg/src/other.py", "unrelated")
-        result = self.check("matched", 3, "report_match", "pkg/src", timeout=20)
-        self.assertEqual(result["matching_paths"], ["pkg/src/.extra/item.py", "pkg/src/generated/app.py"])
+        result = self.check("matched", 4, "report_match", "pkg/src", timeout=20)
+        self.assertEqual(result["matching_paths"], ["pkg/src/.extra/item.py", "pkg/src/generated/.hit",
+                                                    "pkg/src/generated/app.py"])
         self.assertEqual(result["skipped_paths"][0]["path"], "pkg/src/generated/skip.py")
+
+    def test_nested_git_pruning_skips_invalid_rules_in_excluded_tree(self):
+        self.put(".gitignore", "/pkg/\n")
+        self.put(".ignore", "!pkg/src/.hit\n")
+        self.put("pkg/.git/HEAD", "ref: refs/heads/main")
+        self.put("pkg/src/.gitignore", "blocked/\n")
+        self.put("pkg/src/blocked/.ignore", "{bad\n")
+        self.put("pkg/src/blocked/decoy.py", "decoy")
+        self.put("pkg/src/main.py")
+        result = self.check("matched", 1, "report_match", "pkg/src", timeout=20)
+        self.assertEqual(result["matching_paths"], ["pkg/src/main.py"])
+        with patch("diditsearch.explain._NESTED_LIMIT", 0):
+            self.check("matched", None, "report_match", "pkg/src", timeout=20, complete=False)
+            self.check("partial", None, "narrow_scope", "pkg/src", pattern="absent", timeout=20, complete=False)
 
     def test_empty_missing_bad_and_excluded(self):
         self.check("no_files", 0, "review_scope")

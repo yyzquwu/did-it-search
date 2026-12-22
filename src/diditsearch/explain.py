@@ -22,6 +22,7 @@ _IS_RESERVED = getattr(os.path, "isreserved", lambda name: Path(name).is_reserve
 _LIST = ("--files", "--null")
 _SCAN = ("--no-mmap", "--null")
 _EXAMPLE_LIMIT = 3
+_NESTED_LIMIT = 256
 
 SkipKind = Literal["ignored", "hidden", "binary", "excluded"]
 
@@ -188,10 +189,10 @@ def _selected(rg, target, directory, glob, workspace=None):
                   *_prune(target.relative_to(base).parts)) & {target}
 
 
-def _workspace_walk(rg, root, target, hidden, *overrides):
+def _workspace_walk(rg, root, target, hidden):
     """Read parent rules within the workspace, including explicit re-inclusions."""
     parts = target.relative_to(root).parts
-    opts = ("--no-require-git", *overrides, *_prune(parts))
+    opts = ("--no-require-git", *_prune(parts))
     if hidden:
         return _files(rg, root, "--hidden", *opts)
     # Naming a hidden directory makes its ancestors visible, not its hidden children.
@@ -210,11 +211,13 @@ def _nested_inclusions(rg, outer, root, target, hidden, eligible):
     """Replay ambiguous names when the outer Git walk prunes the entire nested repo."""
     from .evidence_rules import _read_small, _regular, _stat
 
-    possible = _workspace_walk(rg, outer, target, hidden, "--no-ignore-vcs")
-    missing = {p for p in possible - eligible if p.is_relative_to(target)}
+    # Inventory names without interpreting rules yet. An inner .gitignore may
+    # unhide a file, or prune a whole directory before its rules should be read.
+    possible = _files(rg, target, "--no-ignore", "--hidden") if target.is_dir() else {target}
+    missing = possible - eligible
     if not missing:
         return set()
-    if len(missing) > 256:
+    if len(missing) > _NESTED_LIMIT:
         raise _Incomplete("Too many ambiguous nested paths.")
     # Ripgrep must combine ancestor .ignore rules with *only* the inner Git rules.
     # Recreate just that hierarchy using empty files and bounded, regular rule files.
@@ -459,6 +462,7 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                           if workspace is None or p.is_relative_to(workspace)
                           if (p / ".ignore").is_file() or (p / ".rgignore").is_file()), None)
         eligible = scope
+        incomplete = False
         explicit = not directory or bool(glob and not glob.startswith("!"))
         if workspace is not None and (root != target or outer is not None):
             # A child-only walk loses parent negations. A parent-only walk may prune
@@ -466,7 +470,11 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
             eligible = _workspace_walk(rg, root, target, explicit)
             if outer is not None:
                 inherited = _workspace_walk(rg, outer, target, explicit)
-                eligible |= inherited or _nested_inclusions(rg, outer, root, target, explicit, eligible)
+                try:
+                    eligible |= inherited or _nested_inclusions(rg, outer, root, target, explicit, eligible)
+                except (OSError, _Incomplete):
+                    # Still search independently verified files. A miss cannot be conclusive.
+                    incomplete = True
             eligible = {p for p in eligible if p.is_relative_to(target)}
             if explicit:
                 eligible &= scope
@@ -487,7 +495,6 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         multiline = ("--multiline",) if "\n" in pattern else ()
         literal = ("--fixed-strings", "--case-sensitive", *multiline, "-e", pattern)
         limit = _ARG_LIMIT - _arg_size((*rg.command, *_SCAN, "--files-with-matches", *literal, "--")) - 128
-        incomplete = False
         for batch in _batches(eligible, base, limit):
             code, out, err = rg.run(base, *_SCAN, "--text", "--files-without-match", "-e", r"\x00", "--", *batch)
             text = _names(out)
