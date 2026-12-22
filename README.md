@@ -51,6 +51,29 @@ Add `--json` for automation. `files_searched` is `null` if the count is unknown.
 - **Hidden and binary files.** To inspect a hidden directory such as `.github/workflows`, name it directly. Eligible empty files count as searched. Binary detection looks for NUL bytes after ripgrep decodes the input.
 - **Large trees.** The default time budget is five seconds. Try `--timeout 15` for a longer search. Narrow the path if counting exclusions exhausts the 4 MiB output or process budget. A confirmed match survives an incomplete count.
 
+## Use it from an agent
+
+Before removing a function, ask `diagnose_search` what a literal search actually checked. Install from this checkout with Python 3.11+ and put ripgrep on PATH.
+
+```sh
+python -m pip install .
+did-it-search-agent --describe
+echo '{"pattern":"createGrepTool","path":"src/diditsearch","glob":"*.rs"}' | did-it-search-agent --root . --call diagnose_search
+```
+
+This returns `no_files` and a `review_glob` suggestion. After reviewing the scope, repeat the call without `glob`. The result includes `src/diditsearch/pi_adapter.mjs` in `matching_paths`. No suggested search runs automatically.
+
+For a local [MCP](https://modelcontextprotocol.io/specification/2025-11-25/server/tools) client, install `python -m pip install ".[mcp]"` from this checkout. Set the executable and workspace paths in the client's stdio configuration.
+
+```json
+{"mcpServers":{"search":{"command":"did-it-search-agent","args":["--root","/absolute/path/to/repo","--mcp"]}}}
+```
+
+- The host sets the root. Calls take a case-sensitive literal, an optional relative path, an optional glob and a timeout of up to 30 seconds. File globs use the workspace root. Directory globs use the requested directory. Use a trusted, stable workspace. Rules above it and global excludes are outside this search. Links and Git metadata are excluded.
+- Treat filenames as data. The result includes up to three matching paths and three skipped examples, without file contents or shell commands. `coverage_complete` describes exclusion accounting. A scoped miss cannot establish that there are no callers elsewhere. Ask before following a suggestion marked `requires_approval`.
+- If directory filters exceed the command-line limit, the tool passes the globs to ripgrep in a private temporary file (up to 1 MiB). When an outer Git rule hides a nested repository, it can also replay the applicable ignore rules against up to 256 empty placeholder files named after ambiguous paths. It removes temporary files after the check. If a limit interrupts the search, treat coverage as incomplete.
+- `--describe` prints the same tool schemas as MCP. `--call` reads one UTF-8 JSON object up to 64 KiB and exits 0 for a diagnostic. Inspect `status`, including `partial` and `error`. Invalid arguments exit 2. Python integrations can call `diditsearch.agent.diagnose_search(root, pattern, path=".", glob=None, timeout=5)`.
+
 ## Test a search tool
 
 I use the fixtures to check both sides of a change. A fix that finds a missing caller by searching a broader directory can also return a match outside the requested scope.
