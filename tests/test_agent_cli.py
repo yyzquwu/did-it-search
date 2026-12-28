@@ -65,6 +65,32 @@ class AgentCliTests(unittest.TestCase):
             self.assertNotIn(b"private", err.stderr)
 
     @unittest.skipUnless(find_spec("mcp"), "Install the mcp extra to test stdio")
+    def test_mcp_client_disconnect(self):
+        init = {"id": 0, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}}
+        call = {"method": "tools/call", "params": {"name": TOOL, "arguments": ARGS}}
+
+        def encode(message):
+            return (json.dumps({"jsonrpc": "2.0", **message}) + "\n").encode()
+
+        for count in (1, 50):
+            with self.subTest(count=count), subprocess.Popen(
+                [*CMD, *self.scope, "--mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ) as proc:
+                try:
+                    proc.stdin.write(encode(init))
+                    proc.stdin.flush()
+                    self.assertIn("result", json.loads(proc.stdout.readline()))
+                    proc.stdin.write(encode({"method": "notifications/initialized"}))
+                    proc.stdin.write(b"".join(encode(dict(call, id=i + 1)) for i in range(count)))
+                    proc.stdin.flush()
+                    proc.stdout.close()
+                    code = proc.wait(timeout=15)
+                    self.assertEqual((code, proc.stderr.read()), (0, b""))
+                finally:
+                    proc.kill()
+
+    @unittest.skipUnless(find_spec("mcp"), "Install the mcp extra to test stdio")
     def test_mcp(self):
         asyncio.run(asyncio.wait_for(self.session(), timeout=60))
 
