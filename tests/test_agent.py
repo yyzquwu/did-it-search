@@ -101,6 +101,19 @@ class AgentTests(unittest.TestCase):
             self.assertLess(partial["matching_files"], 40)
             self.assertEqual(partial["matching_paths"], result["matching_paths"])
 
+    def test_matching_files_counts_hard_links_separately(self):
+        original = self.put("a.py")
+        try:
+            (self.root / "b.py").hardlink_to(original)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"Cannot create a hard link: {exc}")
+        complete = self.check("matched", 2, "report_match")
+        with patch("diditsearch.explain._PROCESS_LIMIT", 3):
+            limited = self.check("matched", 2, "report_match", complete=False)
+        for result in (complete, limited):
+            self.assertEqual(result["matching_files"], 2)
+            self.assertEqual(result["matching_paths"], ["a.py", "b.py"])
+
     @unittest.skipIf(os.name == "nt", "Requires POSIX filenames and long paths")
     def test_matching_files_includes_withheld_paths(self):
         self.put("unsafe:name")
