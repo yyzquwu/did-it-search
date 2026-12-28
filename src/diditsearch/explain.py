@@ -2,6 +2,7 @@
 
 import math
 import os
+import re
 import stat
 import subprocess
 import time
@@ -51,6 +52,7 @@ class ExplainReport(TypedDict):
 
 class _Matches:
     def __init__(self):
+        self.ignore_parse_error = False
         self.count = 0
         self.paths = []
 
@@ -62,6 +64,19 @@ class _Matches:
 
 class _Incomplete(Exception):
     pass
+
+
+class _IgnoreParseError(_Incomplete):
+    pass
+
+
+# rg reports malformed rules as warnings on an otherwise successful listing.
+# Require whole records, including the control filename and line number. Reject
+# ambiguous paths (embedded colons/newlines), mixed errors and unknown formats.
+_IGNORE_WARNING = re.compile(
+    rb"(?:rg: )?\.[\\/](?:[^:/\\\r\n]+[\\/])*(?:\.(?:gitignore|ignore|rgignore)|\.git[\\/]info[\\/]exclude)"
+    rb": line [1-9][0-9]*: error parsing glob '[^\r\n]*': [^\r\n]+"
+)
 
 
 def _rg_path():
@@ -209,7 +224,12 @@ def _files(rg, cwd, *args, paths=(".",)):
     if err.startswith((b"error parsing glob", b"rg: error parsing glob")):
         raise ValueError("Invalid ripgrep glob.")
     if code not in (0, 1) or err:
-        raise _Incomplete("Ripgrep could not enumerate the scope or read its ignore rules.")
+        message = "Ripgrep could not enumerate the scope or read its ignore rules."
+        if code in (0, 1) and "--no-ignore" not in args and all(
+            _IGNORE_WARNING.fullmatch(line) for line in err.splitlines()
+        ):
+            raise _IgnoreParseError(message)
+        raise _Incomplete(message)
     return {cwd / name for name in _names(out)}
 
 
@@ -669,6 +689,9 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         detail = "The search scope changed during the search." + _skip_note(ignored, hidden, binary)
         return _result("matched" if matched else "partial", detail, count, skipped_paths=examples)
     except _Incomplete as exc:
+        # Only propagate terminal failures. Nested replay can recover from a failed walk.
+        if matches is not None and isinstance(exc, _IgnoreParseError):
+            matches.ignore_parse_error = True
         detail = f"Found a literal match. {exc}" if matched else str(exc)
         return _result("matched" if matched else "partial", detail + _skip_note(ignored, hidden, binary), count,
                        skipped_paths=examples)

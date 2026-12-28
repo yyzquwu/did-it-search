@@ -450,6 +450,12 @@ class AgentTests(unittest.TestCase):
         self.put("visible")
         interrupted = self.check("partial", None, "narrow_scope", timeout=1e-10, complete=False)
         self.assertEqual(interrupted["matching_files"], 0)
+        with patch("diditsearch.explain._OUTPUT_LIMIT", 1):
+            self.check("partial", None, "narrow_scope", complete=False)
+        warning = b"rg: ./.gitignore: line 1: error parsing glob 'bad{': unclosed alternate group"
+        for code, err in [(2, warning), (1, b"rg: ./other: " + warning), (1, warning + b"\nother error")]:
+            with patch.object(_Ripgrep, "run", return_value=(code, b"", err)):
+                self.check("partial", None, "narrow_scope", complete=False)
         with patch("diditsearch.explain._PROCESS_LIMIT", 4):
             self.check("matched", 1, "report_match", complete=False)
             self.check("no_match", 1, "narrow_scope", pattern="absent", complete=False)
