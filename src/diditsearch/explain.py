@@ -2,6 +2,7 @@
 
 import math
 import os
+import re
 import stat
 import subprocess
 import time
@@ -51,6 +52,7 @@ class ExplainReport(TypedDict):
 
 class _Matches:
     def __init__(self):
+        self.ignore_parse_error = False
         self.count = 0
         self.paths = []
 
@@ -62,6 +64,25 @@ class _Matches:
 
 class _Incomplete(Exception):
     pass
+
+
+class _IgnoreParseError(_Incomplete):
+    pass
+
+
+def _record_incomplete(matches, exc):
+    # Keep confirmed rule failures even if a later search phase hits a limit.
+    if matches is not None and isinstance(exc, _IgnoreParseError):
+        matches.ignore_parse_error = True
+
+
+# rg reports malformed rules as warnings on an otherwise successful listing.
+# Require whole records, including the control filename and line number. Reject
+# ambiguous paths (embedded colons/newlines), mixed errors and unknown formats.
+_IGNORE_WARNING = re.compile(
+    rb"(?:rg: )?\.[\\/](?:[^:/\\\r\n]+[\\/])*(?:\.(?:gitignore|ignore|rgignore)|\.git[\\/]info[\\/]exclude)"
+    rb": line [1-9][0-9]*: error parsing glob '[^\r\n]*': [^\r\n]+"
+)
 
 
 def _rg_path():
@@ -209,7 +230,12 @@ def _files(rg, cwd, *args, paths=(".",)):
     if err.startswith((b"error parsing glob", b"rg: error parsing glob")):
         raise ValueError("Invalid ripgrep glob.")
     if code not in (0, 1) or err:
-        raise _Incomplete("Ripgrep could not enumerate the scope or read its ignore rules.")
+        message = "Ripgrep could not enumerate the scope or read its ignore rules."
+        if code in (0, 1) and "--no-ignore" not in args and all(
+            _IGNORE_WARNING.fullmatch(line) for line in err.splitlines()
+        ):
+            raise _IgnoreParseError(message)
+        raise _Incomplete(message)
     return {cwd / name for name in _names(out)}
 
 
@@ -320,7 +346,7 @@ def _nested_inclusions(rg, outer, root, target, hidden, eligible, glob, possible
         return missing & {outer / p.relative_to(tree) for p in found}
 
 
-def _workspace_paths(rg, root, outer, target, hidden, glob=None, candidates=None):
+def _workspace_paths(rg, root, outer, target, hidden, glob=None, candidates=None, *, matches=None):
     # A child-only walk loses parent negations. A parent-only walk may prune
     # a nested repository via Git rules that stop at its boundary.
     eligible = _workspace_walk(rg, root, target, hidden, glob, candidates)
@@ -329,7 +355,8 @@ def _workspace_paths(rg, root, outer, target, hidden, glob=None, candidates=None
         inherited = _workspace_walk(rg, outer, target, hidden, glob, candidates)
         try:
             eligible |= inherited or _nested_inclusions(rg, outer, root, target, hidden, eligible, glob, candidates)
-        except (OSError, _Incomplete):
+        except (OSError, _Incomplete) as exc:
+            _record_incomplete(matches, exc)
             # Still search verified files. A miss cannot be conclusive.
             incomplete = True
     return {p for p in eligible if p.is_relative_to(target)}, incomplete
@@ -577,7 +604,9 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         pending = set()
         eligible = scope
         if workspace is not None:
-            eligible, incomplete = _workspace_paths(rg, root, outer, target, explicit, glob if directory else None)
+            eligible, incomplete = _workspace_paths(
+                rg, root, outer, target, explicit, glob if directory else None, matches=matches
+            )
             if not directory:
                 eligible &= scope
             else:
@@ -603,7 +632,9 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
             # A positive glob already selects matching dotfiles in visible folders.
             yield from _batches(eligible, base, limit)
             if pending:
-                recovered, partial = _workspace_paths(rg, root, outer, target, False, glob, pending)
+                recovered, partial = _workspace_paths(
+                    rg, root, outer, target, False, glob, pending, matches=matches
+                )
                 incomplete |= partial
                 recovered &= pending
                 if recovered and outer is not None:
@@ -662,6 +693,7 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                 examples = [_skip(base, target, "excluded")]
             rg.remaining()
         except (_Incomplete, OSError) as exc:
+            _record_incomplete(matches, exc)
             extra_detail = f" Exclusion examples incomplete: {exc}"
     except (FileNotFoundError, NotADirectoryError):
         if target is None:
@@ -669,6 +701,7 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         detail = "The search scope changed during the search." + _skip_note(ignored, hidden, binary)
         return _result("matched" if matched else "partial", detail, count, skipped_paths=examples)
     except _Incomplete as exc:
+        _record_incomplete(matches, exc)
         detail = f"Found a literal match. {exc}" if matched else str(exc)
         return _result("matched" if matched else "partial", detail + _skip_note(ignored, hidden, binary), count,
                        skipped_paths=examples)
