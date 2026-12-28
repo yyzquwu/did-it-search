@@ -494,6 +494,49 @@ class AgentTests(unittest.TestCase):
         self.enterContext(patch("diditsearch.explain._ARG_LIMIT", 1200))
         self.enterContext(patch("diditsearch.explain._GLOB_LIMIT", 1500))
 
+    def test_outer_order_keeps_nested_hit_before_later_siblings(self):
+        self.outer_scope()
+        self.put("inner/a", "other")
+        self.put("inner/b/hit")
+        for i in range(8):
+            self.put(f"inner/z{i}", "other")
+        for parent in ("inner", "inner/b"):
+            for i in range(50):
+                self.put(f"{parent}/wide-generated-file-with-a-long-name-{i}")
+        with patch("diditsearch.explain._PROCESS_LIMIT", 9):
+            result = self.check("matched", None, "report_match", "inner", complete=False)
+        self.assertEqual(result["matching_paths"], ["inner/b/hit"])
+
+    @unittest.skipIf(os.name == "nt", "Windows disallows tabs in filenames")
+    def test_outer_skipped_names_do_not_spend_processes(self):
+        self.outer_scope()
+        for i in range(12):
+            self.put("inner/" + "a" * 50 + f"\t{i}", "other")
+        self.put("inner/hit")
+        for i in range(50):
+            self.put(f"inner/wide-generated-file-with-a-long-name-{i}")
+        with patch("diditsearch.explain._PROCESS_LIMIT", 8):
+            result = self.check("matched", None, "report_match", "inner", complete=False)
+        self.assertEqual(result["matching_paths"], ["inner/hit"])
+
+    def test_outer_dense_listing_keeps_first_hit(self):
+        self.outer_scope()
+        self.put("inner/a")
+        for i in range(40):
+            self.put(f"inner/z-generated-file-{i:02}", "other")
+        with patch("diditsearch.explain._OUTPUT_LIMIT", 1400):
+            self.assertEqual(explain("needle", self.root / "inner")["status"], "matched")
+
+    def test_outer_sibling_exclusions_can_spill(self):
+        self.outer_scope()
+        for i in range(20):
+            self.put(f"inner/wide-generated-file-with-a-long-name-{i}")
+            self.put(f"inner/f{i:02}", "other")
+        self.put("inner/z")
+        with patch("diditsearch.explain._PROCESS_LIMIT", 7):
+            result = self.check("matched", 21, "report_match", "inner")
+        self.assertEqual(result["matching_paths"], ["inner/z"])
+
     def test_outer_wide_ignored_siblings_leave_room_for_hit(self):
         self.outer_scope()
         self.put("inner/main.py", "NEEDLE")
@@ -547,6 +590,13 @@ class AgentTests(unittest.TestCase):
         self.put("inner/cache-bad/.ignore", "[z-a]\n")
         last = "inner/" + "z" * 50 + ".py"
         self.put(last)
+        # The last probe would skip for free. Do not charge it to the batch.
+        self.check("partial", None, "narrow_scope", "inner", complete=False)
+
+        # Allow that probe to spill while still forcing the outer fallback.
+        self.enterContext(patch("diditsearch.explain._GLOB_LIMIT", 4000))
+        for i in range(60):
+            (self.root / "inner" / f"cache-extra-generated-directory-with-a-long-name-{i}").mkdir()
         self.assertEqual(explain("needle", self.root / "inner")["status"], "matched")
         self.check("matched", 41, "report_match", "inner")
         self.check("matched", 41, "report_match", "inner", pattern="NEEDLE", ignore_case=True)

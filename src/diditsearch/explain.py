@@ -7,7 +7,7 @@ import stat
 import subprocess
 import time
 from heapq import nsmallest
-from itertools import chain
+from itertools import chain, groupby
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
@@ -420,6 +420,40 @@ def _restricted(rg, root, target, eligible, *flags):
     return eligible & _files(rg, root, *flags, *opts)
 
 
+def _outer_runs(rg, outer, files, flags, base, limit):
+    # Keep main's order. One listing replaces N probes and returns the same
+    # records. Split at zero-cost skips and reserve all three output records
+    # per file so later paths cannot crowd out an earlier hit.
+    for parent, paths in groupby(sorted(files), key=lambda path: path.parent):
+        costs = {p: 3 * (len(os.fsencode(p.relative_to(outer))) + 3) for p in paths}
+        remaining = sum(costs.values())
+        run = set()
+        for path, cost in costs.items():
+            rg.remaining()
+            if remaining > rg.left:
+                yield None, {path}
+                remaining -= cost
+                continue
+            remaining -= cost
+            relative = path.relative_to(outer)
+            opts = tuple(_prune(relative.parts))
+            size = _arg_size((*rg.command, *_LIST, *flags, *opts, *_METADATA, "--", "."))
+            skipped = size > _ARG_LIMIT and (
+                size > _GLOB_LIMIT or not all(arg.isprintable() for arg in opts)
+            )
+            name = "." + os.sep + os.fspath(path.relative_to(base))
+            single = skipped or _arg_size((name,)) + 1 > limit
+            if single and run:
+                yield parent, run
+                run = set()
+            if single:
+                yield None, {path}
+                continue
+            run.add(path)
+        if run:
+            yield parent, run
+
+
 def _outer_group(rg, outer, parent, candidates, flags):
     # Stay rooted above the ignore rules. A positive glob or an explicit
     # path would override exclusions. Prune child directories before rg
@@ -435,21 +469,10 @@ def _outer_group(rg, outer, parent, candidates, flags):
                 continue
             rule = prefix + _literal_glob(entry.name)
             size += _arg_size(("--glob", rule)) + 2
-            if size > _ARG_LIMIT or rule.rstrip() != rule or re.search(r"[\ud800-\udfff]", rule):
+            if size > _GLOB_LIMIT or rule.rstrip() != rule or re.search(r"[\ud800-\udfff]", rule):
                 raise _FilterLimit("Too many sibling filters.")
             opts.extend(("--glob", rule))
     return _files(rg, outer, *flags, *opts)
-
-
-def _probe_files(rg, outer, candidates, flags):
-    # Search each verified file before the next probe can exhaust the budget.
-    for path in sorted(candidates)[:_PROCESS_LIMIT]:
-        rg.remaining()
-        try:
-            if _restricted(rg, outer, path, {path}, *flags):
-                yield path
-        except _FilterLimit:
-            continue
 
 
 def _batches(files, base, limit):
@@ -677,24 +700,27 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                     files.intersection_update(_restricted(rg, outer, target, files, *flags))
                 except _FilterLimit as exc:
                     used_fallback = True
-                    groups = {}
-                    for path in sorted(files):
-                        groups.setdefault(path.parent, set()).add(path)
-                    for parent, candidates in groups.items():
-                        try:
-                            allowed = _outer_group(rg, outer, parent, candidates, flags)
-                        except _FilterLimit:
-                            # A wide directory can exhaust the output budget
-                            # before the first hit. Preserve single-file probes.
-                            filter_reason = str(exc)
-                            for path in _probe_files(rg, outer, candidates, flags):
-                                yield from _batches([path], base, limit)
-                            continue
-                        excluded = candidates - allowed
-                        if any(not path.is_file() for path in excluded):
-                            incomplete = True
-                        files.difference_update(excluded)
-                        yield from _batches(candidates & allowed, base, limit)
+                    for parent, candidates in _outer_runs(rg, outer, files, flags, base, limit):
+                        if parent is not None:
+                            try:
+                                allowed = _outer_group(rg, outer, parent, candidates, flags)
+                            except _FilterLimit:
+                                pass
+                            else:
+                                excluded = candidates - allowed
+                                if any(not path.is_file() for path in excluded):
+                                    incomplete = True
+                                files.difference_update(excluded)
+                                yield from _batches(candidates & allowed, base, limit)
+                                continue
+                        filter_reason = str(exc)
+                        for path in sorted(candidates):
+                            rg.remaining()
+                            try:
+                                verified = _restricted(rg, outer, path, {path}, *flags)
+                            except _FilterLimit:
+                                continue
+                            yield from _batches(verified, base, limit)
                     return
             yield from _batches(files, base, limit)
 
