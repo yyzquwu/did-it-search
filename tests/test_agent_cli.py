@@ -85,6 +85,7 @@ class AgentCliTests(unittest.TestCase):
                     proc.stdin.write(b"".join(encode(dict(call, id=i + 1)) for i in range(count)))
                     proc.stdin.flush()
                     proc.stdout.close()
+                    proc.stdin.close()
                     code = proc.wait(timeout=15)
                     self.assertEqual((code, proc.stderr.read()), (0, b""))
                 finally:

@@ -5,10 +5,7 @@ import asyncio
 import json
 import os
 import sys
-from concurrent.futures import Future
 from importlib.metadata import version
-from queue import SimpleQueue
-from threading import Thread
 
 from .agent import _scope, diagnose_search
 
@@ -66,35 +63,6 @@ def _call(name, args, root):
     return diagnose_search(root, **args)
 
 
-async def _requests():
-    # The SDK waits for a blocked stdin worker even after stdout disconnects.
-    # Use a daemon with its own buffer so shutdown never waits for client EOF.
-    reads = SimpleQueue()
-    source = open(sys.stdin.fileno(), encoding="utf-8", errors="replace", closefd=False)
-
-    def reader():
-        with source:
-            while result := reads.get():
-                if not result.set_running_or_notify_cancel():
-                    return
-                try:
-                    result.set_result(source.readline())
-                except Exception as exc:
-                    result.set_exception(exc)
-
-    Thread(target=reader, daemon=True).start()
-    try:
-        while True:
-            result = Future()
-            reads.put(result)
-            line = await asyncio.wrap_future(result)
-            if not line:
-                return
-            yield line
-    finally:
-        reads.put(None)
-
-
 async def _serve(root):
     try:
         import anyio
@@ -118,30 +86,24 @@ async def _serve(root):
             result = await asyncio.to_thread(_call, name, arguments, root)
         return [TextContent(type="text", text=json.dumps(result, separators=(",", ":")))], result
 
-    class Disconnected(Exception):
-        pass
-
-    class Replies(anyio.AsyncFile):
-        async def write(self, text):
+    class Replies:
+        def send(self, operation, *args):
             try:
-                return await super().write(text)
+                return operation(*args)
             except BrokenPipeError:
-                raise Disconnected from None
+                # Discard pending replies and the interpreter's final flush until stdin reaches EOF.
+                with open(os.devnull, "w") as sink:
+                    os.dup2(sink.fileno(), sys.stdout.fileno())
 
-        async def flush(self):
-            try:
-                await super().flush()
-            except BrokenPipeError:
-                raise Disconnected from None
+        def write(self, text):
+            return self.send(sys.stdout.write, text)
+
+        def flush(self):
+            self.send(sys.stdout.flush)
 
     sys.stdout.reconfigure(encoding="utf-8", newline="\n")
-    try:
-        async with stdio_server(stdin=_requests(), stdout=Replies(sys.stdout)) as streams:
-            await server.run(*streams, server.create_initialization_options())
-    except* Disconnected:
-        # Prevent a second failed flush during interpreter shutdown.
-        with open(os.devnull, "w") as sink:
-            os.dup2(sink.fileno(), sys.stdout.fileno())
+    async with stdio_server(stdout=anyio.wrap_file(Replies())) as streams:
+        await server.run(*streams, server.create_initialization_options())
 
 
 def main():
