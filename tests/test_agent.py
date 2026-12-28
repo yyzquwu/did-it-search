@@ -443,7 +443,7 @@ class AgentTests(unittest.TestCase):
         with patch("diditsearch.explain._ARG_LIMIT", 1200):
             self.check("partial", None, "narrow_scope", "src", "*", complete=False)
 
-    def check_outer_filter_fallback(self, suffix):
+    def check_outer_filter_fallback(self, suffix, reason):
         self.put(".ignore", "/inner/decoy.py\n")
         self.put("inner/.git/HEAD", "ref: refs/heads/main")
         self.put("inner/.gitignore", "cache-*/\n")
@@ -453,7 +453,7 @@ class AgentTests(unittest.TestCase):
         for i in range(30):
             (self.root / "inner" / f"cache-generated-directory-with-a-long-name-{i}{suffix}").mkdir()
 
-        # Scale down the argv and spill budgets while keeping individual probes small.
+        # Scale down the argv budget so the sibling filters require a spill.
         with patch("diditsearch.explain._ARG_LIMIT", 1200):
             for pattern, status, action, hits in [
                 ("needle", "matched", "report_match", ["inner/main.py"]),
@@ -463,17 +463,24 @@ class AgentTests(unittest.TestCase):
                     report = explain(pattern, self.root / "inner")
                     self.assertEqual(report["status"], status, report)
                     self.assertFalse(report["coverage_complete"])
+                    self.assertIn(reason, report["detail"])
                     result = self.check(status, None, action, "inner", pattern=pattern, complete=False)
                     self.assertEqual(result["matching_paths"], hits)
                     self.assertEqual(result["matching_files"], len(hits))
 
     @patch("diditsearch.explain._GLOB_LIMIT", 1500)
     def test_outer_filters_exceed_spill_budget(self):
-        self.check_outer_filter_fallback("")
+        self.put("inner/" + "a" * 50 + ".py", "needle excluded")
+        self.check_outer_filter_fallback("", "Too many directory filters.")
 
     @unittest.skipIf(os.name == "nt", "Windows disallows tabs in filenames")
     def test_outer_filters_cannot_encode_tabs(self):
-        self.check_outer_filter_fallback("\t")
+        self.check_outer_filter_fallback("\t", "Cannot encode directory filters as single-line globs.")
+
+    @unittest.skipIf(os.name == "nt", "Windows disallows tabs in filenames")
+    def test_outer_filters_skip_unencodable_candidate_before_hit(self):
+        self.put("inner/" + "a" * 151 + "\t.py", "needle excluded")
+        self.check_outer_filter_fallback("\t", "Cannot encode directory filters as single-line globs.")
 
     def test_nested_replay_only_budgets_matching_hidden_names(self):
         self.put(".ignore", "!pkg/src/.allowed/\n")

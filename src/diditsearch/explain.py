@@ -136,7 +136,9 @@ class _Ripgrep:
             raise _Incomplete("Search exceeded its ripgrep process limit.")
         size = _arg_size((*self.command, *args))
         if size > _ARG_LIMIT:
-            if config is None and args[:2] == _LIST and "--glob" in args and size <= _GLOB_LIMIT:
+            if config is None and args[:2] == _LIST and "--glob" in args:
+                if size > _GLOB_LIMIT:
+                    raise _FilterLimit("Search scope exceeded the command-line size limit.")
                 return self._long_listing(cwd, args)
             raise _Incomplete("Search scope exceeded the command-line size limit.")
         command, env = self.command, None
@@ -630,19 +632,25 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         literal = ("--fixed-strings", "--case-sensitive", *multiline, "-e", pattern)
         limit = _ARG_LIMIT - _arg_size((*rg.command, *_SCAN, "--files-with-matches", *literal, "--")) - 128
 
+        filter_reason = None
+
         def verified_batches(files):
-            nonlocal incomplete
+            nonlocal filter_reason
             # A Git boundary resets Git rules, but outer ripgrep rules still apply.
             if files and outer is not None:
                 flags = ("--hidden", "--no-ignore-vcs")
                 try:
                     files.intersection_update(_restricted(rg, outer, target, files, *flags))
-                except _FilterLimit:
+                except _FilterLimit as exc:
                     # Walk from the outer root, never name a candidate directly to rg.
                     # Search each verified file before another probe can exhaust the budget.
-                    incomplete = True
+                    filter_reason = str(exc)
                     for path in sorted(files):
-                        if _restricted(rg, outer, path, {path}, *flags):
+                        try:
+                            verified = _restricted(rg, outer, path, {path}, *flags)
+                        except _FilterLimit:
+                            continue
+                        if verified:
                             yield from _batches([path], base, limit)
                     return
             yield from _batches(files, base, limit)
@@ -683,6 +691,8 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                 incomplete |= code not in (0, 1) or bool(err)
         if incomplete:
             raise _Incomplete("Ripgrep could not read or search all eligible files.")
+        if filter_reason:
+            raise _Incomplete(filter_reason)
         count = searched
         # Count excluded names after searching so a large ignored tree cannot hide a verified hit.
         selected = scope | _selected(rg, target, directory, glob) if directory else scope
