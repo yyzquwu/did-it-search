@@ -103,6 +103,32 @@ class AgentTests(unittest.TestCase):
         self.assertNotIn("private", json.dumps(result))
         self.assertEqual(result["skipped_paths"][0]["path"], "lib/0.py")
 
+    def test_large_root_search_with_bounded_processes_and_output(self):
+        for i in range(800):
+            self.put(f"src/{i:04}-{'x' * 60}.go", "other")
+        self.put("vendor/last.go").write_bytes("needle".encode("utf-16"))
+        self.put("src/binary.go", "needle" + "x" * 100_000 + "\0")
+        self.put(".ignore", "ignored/\n")
+        self.put("ignored/decoy.go")
+        self.put(".cache/decoy.go")
+        self.put("src/decoy.GO")
+        self.put("src/.dot.go", "other")
+        with patch("diditsearch.explain._PROCESS_LIMIT", 8), patch("diditsearch.explain._OUTPUT_LIMIT", 150_000):
+            hit = self.check("matched", 802, "report_match", glob="*.go")
+            self.assertEqual(hit["matching_paths"], ["vendor/last.go"])
+            self.assertEqual(hit["matching_files"], 1)
+            self.assertEqual([p["kind"] for p in hit["skipped_paths"]], ["ignored", "hidden", "binary"])
+            miss = explain("absent", self.root)
+            self.assertEqual((miss["status"], miss["files_searched"], miss["coverage_complete"]),
+                             ("partial", 802, True))
+
+    def test_large_clean_tree_proves_miss(self):
+        for i in range(800):
+            self.put(f"src/{i:04}-{'x' * 60}.go", "")
+        with patch("diditsearch.explain._PROCESS_LIMIT", 6):
+            self.check("no_match", 800, "report_scoped_miss")
+            self.assertEqual(explain("needle", self.root, "*.go")["status"], "no_match")
+
     def test_matching_files_across_batches_and_at_process_limit(self):
         for i in range(40):
             self.put(f"{i:02}-{'x' * 80}.py", "needle\nneedle")
