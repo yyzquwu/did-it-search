@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from diditsearch.agent import diagnose_search
-from diditsearch.explain import _explain, _Ripgrep, explain
+from diditsearch.explain import _explain, _prune, _Ripgrep, explain
 
 
 class AgentTests(unittest.TestCase):
@@ -494,6 +494,45 @@ class AgentTests(unittest.TestCase):
         self.enterContext(patch("diditsearch.explain._ARG_LIMIT", 1200))
         self.enterContext(patch("diditsearch.explain._GLOB_LIMIT", 1500))
 
+    def test_outer_first_probe_precedes_planning_and_long_names_use_groups(self):
+        self.outer_scope()
+        self.put("inner/a")
+        last = "z" * 60
+        self.put("inner/b", "other")
+        self.put("inner/" + last)
+        with patch("diditsearch.explain._prune", wraps=_prune) as prune:
+            result = self.check("matched", 3, "report_match", "inner")
+        self.assertEqual(result["matching_paths"], ["inner/a", "inner/" + last])
+        self.assertFalse(any(last in call.args[0] for call in prune.call_args_list))
+
+    def test_outer_retries_failed_groups_in_order(self):
+        self.outer_scope()
+        for name in "abc":
+            self.put("inner/" + name)
+        run = _Ripgrep.run
+
+        def fail_group(rg, cwd, *args, **kwargs):
+            if phase in args and len(args[args.index("--") + 1:]) > 1:
+                return 2, b"", b"unreadable"
+            return run(rg, cwd, *args, **kwargs)
+
+        with patch.object(_Ripgrep, "run", fail_group):
+            for phase in ("--files-without-match", "--files-with-matches"):
+                with self.subTest(phase=phase):
+                    result = self.check("matched", 3, "report_match", "inner")
+                    self.assertEqual(result["matching_paths"], ["inner/a", "inner/b", "inner/c"])
+
+    @unittest.skipIf(os.name == "nt", "Uses POSIX read permissions")
+    def test_outer_mixed_permissions_preserve_late_hit(self):
+        self.outer_scope()
+        for i in range(23):
+            path = self.put(f"inner/f{i:02}", "needle" if i == 22 else "other")
+            if i % 2:
+                path.chmod(0)
+                if os.access(path, os.R_OK):
+                    self.skipTest("Current user can read mode-zero files")
+        self.assertEqual(explain("needle", self.root / "inner")["status"], "matched")
+
     def test_outer_order_keeps_nested_hit_before_later_siblings(self):
         self.outer_scope()
         self.put("inner/a", "other")
@@ -533,7 +572,9 @@ class AgentTests(unittest.TestCase):
             self.put(f"inner/wide-generated-file-with-a-long-name-{i}")
             self.put(f"inner/f{i:02}", "other")
         self.put("inner/z")
-        with patch("diditsearch.explain._PROCESS_LIMIT", 7):
+        # Five growing groups, plus inventories. Singles would take over 60.
+        self.enterContext(patch("diditsearch.explain._GLOB_LIMIT", 2000))
+        with patch("diditsearch.explain._PROCESS_LIMIT", 20):
             result = self.check("matched", 21, "report_match", "inner")
         self.assertEqual(result["matching_paths"], ["inner/z"])
 
@@ -545,9 +586,9 @@ class AgentTests(unittest.TestCase):
             self.put(f"inner/wide-generated-file-with-a-long-name-{i}")
         with patch("diditsearch.explain._OUTPUT_LIMIT", 1000):
             self.assertEqual(explain("NEEDLE", self.root / "inner")["status"], "matched")
-            hit = self.check("matched", None, "report_match", "inner", ignore_case=True, complete=False)
+            hit = self.check("matched", 1, "report_match", "inner", ignore_case=True, complete=False)
             self.assertEqual(hit["matching_paths"], ["inner/main.py"])
-            self.check("partial", None, "narrow_scope", "inner", complete=False)
+            self.check("partial", 1, "narrow_scope", "inner", complete=False)
 
     def test_outer_miss_requires_final_inventory(self):
         self.outer_scope()
@@ -590,9 +631,6 @@ class AgentTests(unittest.TestCase):
         self.put("inner/cache-bad/.ignore", "[z-a]\n")
         last = "inner/" + "z" * 50 + ".py"
         self.put(last)
-        # The last probe would skip for free. Do not charge it to the batch.
-        self.check("partial", None, "narrow_scope", "inner", complete=False)
-
         # Allow that probe to spill while still forcing the outer fallback.
         self.enterContext(patch("diditsearch.explain._GLOB_LIMIT", 4000))
         for i in range(60):

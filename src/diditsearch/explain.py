@@ -7,7 +7,7 @@ import stat
 import subprocess
 import time
 from heapq import nsmallest
-from itertools import chain, groupby
+from itertools import chain, groupby, islice
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
@@ -420,53 +420,27 @@ def _restricted(rg, root, target, eligible, *flags):
     return eligible & _files(rg, root, *flags, *opts)
 
 
-def _outer_runs(rg, outer, files, flags, base, limit):
-    # Keep main's order. One listing replaces N probes and returns the same
-    # records. Split at zero-cost skips and reserve all three output records
-    # per file so later paths cannot crowd out an earlier hit.
-    for parent, paths in groupby(sorted(files), key=lambda path: path.parent):
-        costs = {p: 3 * (len(os.fsencode(p.relative_to(outer))) + 3) for p in paths}
-        remaining = sum(costs.values())
-        run = set()
-        for path, cost in costs.items():
-            rg.remaining()
-            if remaining > rg.left:
-                yield None, {path}
-                remaining -= cost
-                continue
-            remaining -= cost
-            relative = path.relative_to(outer)
-            opts = tuple(_prune(relative.parts))
-            size = _arg_size((*rg.command, *_LIST, *flags, *opts, *_METADATA, "--", "."))
-            skipped = size > _ARG_LIMIT and (
-                size > _GLOB_LIMIT or not all(arg.isprintable() for arg in opts)
-            )
-            name = "." + os.sep + os.fspath(path.relative_to(base))
-            single = skipped or _arg_size((name,)) + 1 > limit
-            if single and run:
-                yield parent, run
-                run = set()
-            if single:
-                yield None, {path}
-                continue
-            run.add(path)
-        if run:
-            yield parent, run
-
-
 def _outer_group(rg, outer, parent, candidates, flags):
     # Stay rooted above the ignore rules. A positive glob or an explicit
     # path would override exclusions. Prune child directories before rg
     # reads their rules, then exclude non-candidates at this depth.
+    # Avoid paying for a failed scan when permissions already require singles.
+    if not all(os.access(path, os.R_OK) for path in candidates):
+        raise _Incomplete("Group contains an unreadable file.")
     parts = parent.relative_to(outer).parts
     prefix = "!" + "/*" * len(parts) + "/"
     opts = [*_prune(parts), "--glob", prefix + "*/"]
     size = _arg_size((*rg.command, *_LIST, *flags, *opts, *_METADATA, "--", "."))
+    # Bound compilation work as well as scan size, even for very short names.
+    siblings = 0
     with os.scandir(parent) as entries:
         for entry in entries:
             rg.remaining()
             if entry.is_dir(follow_symlinks=False) or parent / entry.name in candidates:
                 continue
+            siblings += 1
+            if siblings > 256:
+                raise _FilterLimit("Too many sibling filters.")
             rule = prefix + _literal_glob(entry.name)
             size += _arg_size(("--glob", rule)) + 2
             if size > _GLOB_LIMIT or rule.rstrip() != rule or re.search(r"[\ud800-\udfff]", rule):
@@ -691,8 +665,86 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         filter_reason = None
         used_fallback = False
 
+        def record_binary(batch, text):
+            nonlocal binary, binaries, examples
+            binary += len(batch) - len(text)
+            names = (base / name for name in map(Path, batch)
+                     if name not in text and Path(name.name) not in _CONTROL_NAMES)
+            binaries = nsmallest(_EXAMPLE_LIMIT, chain(binaries, names), key=Path.as_posix)
+            examples = [_skip(base, name, "binary") for name in binaries]
+
+        def scan(batch, *, grouped=False):
+            nonlocal incomplete, matched, searched
+            code, out, err = rg.run(base, *_SCAN, "--text", "--files-without-match", "-e", r"\x00", "--", *batch)
+            text = _names(out)
+            clean = code in (0, 1) and not err
+            if not clean:
+                if grouped:
+                    raise _Incomplete("Incomplete binary check.")
+                incomplete = True
+            elif not grouped:
+                record_binary(batch, text)
+            paths = [name for name in batch if Path(name) in text]
+            if paths:
+                code, out, err = rg.run(base, *_SCAN, "--files-with-matches", *literal, "--", *paths)
+                hits = _names(out)
+                clean &= code in (0, 1) and not err
+                if grouped and not clean:
+                    raise _Incomplete("Incomplete literal search.")
+                matched |= bool(hits)
+                if matches is not None and hits:
+                    matches.add(base, hits)
+                searched += len(paths)
+                incomplete |= not clean
+            if grouped:
+                record_binary(batch, text)
+            return clean
+
+        def fallback(files, flags, reason):
+            nonlocal filter_reason, incomplete
+            # Finish the first probe before planning ahead. Grow only on success:
+            # a failed group adds at most one listing and two scans before retry.
+            for parent, paths in groupby(sorted(files), key=lambda p: p.parent):
+                size = 1
+                while group := list(islice(paths, size)):
+                    if size > 1:
+                        try:
+                            candidates = set(group)
+                            allowed = candidates & _outer_group(rg, outer, parent, candidates, flags)
+                            excluded = candidates - allowed
+                            if any(not p.is_file() for p in excluded):
+                                raise _Incomplete("Candidate vanished.")
+                            batches = list(_batches(allowed, base, limit))
+                            if len(batches) > 1:
+                                raise _FilterLimit("Group exceeds argument limit.")
+                            if batches:
+                                scan(batches[0], grouped=True)
+                        except (_Incomplete, OSError):
+                            size = 1
+                        else:
+                            files.difference_update(excluded)
+                            size = min(16, size * 2)
+                            continue
+                    for path in group:
+                        rg.remaining()
+                        try:
+                            verified = _restricted(rg, outer, path, {path}, *flags)
+                        except _FilterLimit:
+                            filter_reason = reason
+                            continue
+                        if not verified:
+                            if path.is_file():
+                                files.discard(path)
+                            else:
+                                incomplete = True
+                        elif not scan(next(_batches(verified, base, limit))):
+                            size = 1
+                            continue
+                        if len(group) == 1:
+                            size = 2
+
         def verified_batches(files):
-            nonlocal filter_reason, used_fallback, incomplete
+            nonlocal used_fallback
             # A Git boundary resets Git rules, but outer ripgrep rules still apply.
             if files and outer is not None:
                 flags = ("--hidden", "--no-ignore-vcs")
@@ -700,27 +752,7 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                     files.intersection_update(_restricted(rg, outer, target, files, *flags))
                 except _FilterLimit as exc:
                     used_fallback = True
-                    for parent, candidates in _outer_runs(rg, outer, files, flags, base, limit):
-                        if parent is not None:
-                            try:
-                                allowed = _outer_group(rg, outer, parent, candidates, flags)
-                            except _FilterLimit:
-                                pass
-                            else:
-                                excluded = candidates - allowed
-                                if any(not path.is_file() for path in excluded):
-                                    incomplete = True
-                                files.difference_update(excluded)
-                                yield from _batches(candidates & allowed, base, limit)
-                                continue
-                        filter_reason = str(exc)
-                        for path in sorted(candidates):
-                            rg.remaining()
-                            try:
-                                verified = _restricted(rg, outer, path, {path}, *flags)
-                            except _FilterLimit:
-                                continue
-                            yield from _batches(verified, base, limit)
+                    fallback(files, flags, str(exc))
                     return
             yield from _batches(files, base, limit)
 
@@ -739,25 +771,7 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                 eligible.update(recovered)
 
         for batch in batches():
-            code, out, err = rg.run(base, *_SCAN, "--text", "--files-without-match", "-e", r"\x00", "--", *batch)
-            text = _names(out)
-            if code in (0, 1) and not err:
-                binary += len(batch) - len(text)
-                names = (base / name for name in map(Path, batch)
-                         if name not in text and Path(name.name) not in _CONTROL_NAMES)
-                binaries = nsmallest(_EXAMPLE_LIMIT, chain(binaries, names), key=Path.as_posix)
-                examples = [_skip(base, name, "binary") for name in binaries]
-            else:
-                incomplete = True
-            paths = [name for name in batch if Path(name) in text]
-            if paths:
-                code, out, err = rg.run(base, *_SCAN, "--files-with-matches", *literal, "--", *paths)
-                hits = _names(out)
-                matched |= bool(hits)
-                if matches is not None and hits:
-                    matches.add(base, hits)
-                searched += len(paths)
-                incomplete |= code not in (0, 1) or bool(err)
+            scan(batch)
         if incomplete:
             raise _Incomplete("Ripgrep could not read or search all eligible files.")
         if filter_reason:
