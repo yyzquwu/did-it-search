@@ -53,14 +53,16 @@ Add `--json` for automation. `files_searched` is `null` if the count is unknown.
 
 ## Use it from an agent
 
-Before removing a function, ask `diagnose_search` what a literal search actually checked. Try this from the repository root with ripgrep on PATH.
+Try `diagnose_search` in an empty directory with ripgrep on PATH.
 
 ```sh
+echo 'load_settings()' > app.py
 uvx --from did-it-search==0.6.0 did-it-search-agent --describe
-echo '{"pattern":"createGrepTool","path":"src/diditsearch","glob":"*.rs"}' | uvx --from did-it-search==0.6.0 did-it-search-agent --root . --call diagnose_search
+echo '{"pattern":"load_settings","glob":"*.rs"}' | uvx --from did-it-search==0.6.0 did-it-search-agent --root . --call diagnose_search
+echo '{"pattern":"load_settings"}' | uvx --from did-it-search==0.6.0 did-it-search-agent --root . --call diagnose_search
 ```
 
-This returns `no_files` and a `review_glob` suggestion. After reviewing the scope, repeat the call without `glob`. The result includes `src/diditsearch/pi_adapter.mjs` in `matching_paths`. No suggested search runs automatically.
+The Rust glob selects nothing (`status: no_files`, `next_step.action: review_glob`). The second call drops the glob and finds the caller (`status: matched`, `matching_files: 1`, `matching_paths: ["app.py"]`). No suggested search runs automatically.
 
 For a local [MCP](https://modelcontextprotocol.io/specification/2025-11-25/server/tools) client, use the `mcp` extra and set the workspace root in the stdio configuration.
 
@@ -145,7 +147,7 @@ uvx --from git+https://github.com/yyzquwu/did-it-search.git@v0.6.0 did-it-search
 | Before · `1f7c685` | `No matches found` | `No matches found` |
 | After · `6bf2ab9` | `migrations/main/a.js:1: console.log("hello");` | `No matches found` |
 
-The replay needs network access to GitHub and npm. It verifies the commit IDs and downloaded package hashes, then runs upstream code in a temporary directory without a model or API key. Exit `0` reproduces the transition, `1` indicates different behavior and `2` means the replay couldn't run. See the [recorded replay](study/pi-11895.json) for the native responses. My v0.1 reference also missed the target. It now evaluates folder globs relative to the requested directory.
+The replay needs network access to GitHub and npm. It verifies the commit IDs and downloaded package hashes, then runs upstream code in a temporary directory without a model or API key. Exit `0` reproduces the transition, `1` indicates different behavior and `2` means the replay couldn't run. See the [recorded replay](https://github.com/yyzquwu/did-it-search/blob/v0.6.0/study/pi-11895.json) for the native responses. My v0.1 reference also missed the target. It now evaluates folder globs relative to the requested directory.
 
 To grade your local `@earendil-works/pi-coding-agent` installation, run this from the project that depends on it. Remove both `--case` options to check all eight fixtures.
 
@@ -186,6 +188,6 @@ New regressions or changed failures exit `1`. Known failures and improvements pa
 
 The reference adapter targets small, stable fixtures. It includes dotfiles, skips Git metadata and links, and applies in-tree ignore rules even to named files. It reads up to 1 MiB plus one byte per eligible file. UTF-16 input containing NUL bytes counts as binary in this reference, while native ripgrep can decode a UTF-16 BOM.
 
-In a [three-project pilot](study/README.md), all three agents investigated ambiguous initial results and answered correctly. The study includes the prompts, search outputs, follow-ups and final answers.
+In a [three-project pilot](https://github.com/yyzquwu/did-it-search/blob/v0.6.0/study/README.md), all three agents investigated ambiguous initial results and answered correctly. The study includes the prompts, search outputs, follow-ups and final answers.
 
 Contributors can install from a checkout with `python -m pip install .` and run `python -m unittest discover -s tests`.
