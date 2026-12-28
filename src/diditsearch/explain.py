@@ -100,12 +100,37 @@ def _rg_path():
 
 class _Ripgrep:
     def __init__(self, deadline, executable):
+        self.metadata = {}
+        self.exclude_root = self.exclude = None
         self.deadline = deadline
         self.left = _OUTPUT_LIMIT
         self.runs = _PROCESS_LIMIT
         if not executable:
             raise ValueError("ripgrep (rg) must be available on PATH.")
         self.command = (os.path.abspath(executable), "--no-config", "--no-follow", "--threads=1")
+
+    def in_metadata(self, directory):
+        # Bare repositories and separate Git directories can have arbitrary
+        # names. Check each ancestor once, including for explicitly named files.
+        if directory in self.metadata:
+            return self.metadata[directory]
+        pending = []
+        while directory not in self.metadata:
+            self.remaining()
+            pending.append(directory)
+            if (directory / "HEAD").is_file() and (
+                (directory / "commondir").is_file()
+                or (directory / "objects").is_dir() and (directory / "refs").is_dir()
+            ):
+                self.metadata[directory] = True
+                break
+            if directory == directory.parent:
+                self.metadata[directory] = False
+                break
+            directory = directory.parent
+        result = self.metadata[directory]
+        self.metadata.update(dict.fromkeys(pending, result))
+        return result
 
     def remaining(self):
         remaining = self.deadline - time.monotonic()
@@ -193,6 +218,33 @@ def _path(path):
     return path.resolve(strict=True)
 
 
+def _gitfile_exclude(root):
+    """Resolve Git's gitfile and optional commondir relative to their owners."""
+    from .evidence_rules import _read_small, _stat
+
+    marker = root / ".git"
+    if not marker.is_file():
+        return None
+    data = _read_small(marker, _stat(marker))
+    if not data or not data.startswith(b"gitdir: "):
+        return None
+    try:
+        admin = _path(root / os.fsdecode(data[8:].rstrip(b"\r\n")))
+        pointer = admin / "commondir"
+        if info := _stat(pointer):
+            common = _read_small(pointer, info)
+            if not common:
+                return None
+            admin = _path(admin / os.fsdecode(common.rstrip(b"\r\n")))
+        if (admin / "HEAD").is_file():
+            exclude = _path(admin / "info/exclude")
+            if exclude.is_file():
+                return exclude
+    except (FileNotFoundError, NotADirectoryError, ValueError):
+        pass
+    return None
+
+
 def _walk_root(directory, workspace=None):
     # Start above applicable ignore rules so an explicit path cannot bypass an ignored parent.
     root = directory
@@ -232,6 +284,9 @@ def _names(output):
 
 
 def _files(rg, cwd, *args, paths=(".",)):
+    # --ignore-file is relative to cwd and remains active even with --no-ignore.
+    if cwd == rg.exclude_root and rg.exclude and "--no-ignore" not in args:
+        args = (*args, "--ignore-file", str(rg.exclude))
     code, out, err = rg.run(cwd, *_LIST, *args, *_METADATA, "--", *paths)
     if err.startswith((b"error parsing glob", b"rg: error parsing glob")):
         raise ValueError("Invalid ripgrep glob.")
@@ -242,7 +297,8 @@ def _files(rg, cwd, *args, paths=(".",)):
         ):
             raise _IgnoreParseError(message)
         raise _Incomplete(message)
-    return {cwd / name for name in _names(out)}
+    files = (cwd / name for name in _names(out))
+    return {path for path in files if not rg.in_metadata(path.parent)}
 
 
 def _selected(rg, target, directory, glob, workspace=None):
@@ -615,7 +671,11 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
             # Walk applicable rules inside the workspace explicitly, independent of the host cwd.
             rg.command += ("--no-ignore-parent", "--no-ignore-global")
         base = target if directory else target.parent
+        if rg.in_metadata(base):
+            return _result("no_files", "Git metadata is outside the search scope.", 0, coverage_complete=True)
         root = _walk_root(base, workspace)
+        rg.exclude_root = root
+        rg.exclude = _gitfile_exclude(root)
         glob_args = ("--glob", glob) if glob is not None else ()
         explicit = not directory or bool(glob and not glob.startswith(("!", "#") if workspace else "!"))
         scope = set()

@@ -1,6 +1,7 @@
 import json
 import os
 import shutil
+import subprocess
 import unittest
 from contextlib import chdir
 from pathlib import Path
@@ -21,6 +22,48 @@ class AgentTests(unittest.TestCase):
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_bytes(data.encode())
         return file
+
+    def test_gitfile_excludes_without_git(self):
+        self.put("src/hit.py")
+        self.put("src/keep.py")
+        self.put(".gitignore", "!src/keep.py\n")
+        common = self.root.parent / "private-admin"
+        (common / "info").mkdir(parents=True)
+        (common / "info/exclude").write_text("/src/*.py\n")
+        (common / "HEAD").touch()
+        linked = common / "worktrees/topic"
+        linked.mkdir(parents=True)
+        (linked / "commondir").write_text("../..\n")
+        tools = self.root.parent / "tools"
+        tools.mkdir()
+        shutil.copy2(shutil.which("rg"), tools)
+        with patch.dict(os.environ, PATH=str(tools)):
+            for gitdir in (common, linked, "../private-admin"):
+                self.put(".git", f"gitdir: {gitdir}\n")
+                for path, glob, count in ((".", None, 1), ("src", "*.py", 1), ("src/hit.py", None, 0)):
+                    with self.subTest(gitdir=gitdir, path=path):
+                        result = diagnose_search(self.root, "needle", path, glob)
+                        self.assertEqual(result["matching_files"], count)
+                        self.assertTrue(result["coverage_complete"])
+                        self.assertNotIn("private-admin", json.dumps(result))
+                        self.assertNotIn("/src/*.py", json.dumps(result))
+                        self.assertEqual(explain("needle", self.root / path, glob)["files_searched"], count)
+
+    @unittest.skipUnless(shutil.which("git"), "Git is unavailable")
+    def test_git_metadata_outside_dot_git(self):
+        admin = self.root / "admin"
+        subprocess.run(["git", "init", "-q", "--separate-git-dir", admin, self.root], check=True)
+        self.put("admin/info/private.txt")
+        self.put("source.txt")
+        for path in (".", "admin", "admin/info/private.txt"):
+            result = diagnose_search(self.root, "needle", path, "*.txt")
+            self.assertEqual(result["matching_paths"], ["source.txt"] if path == "." else [])
+            self.assertEqual(result["skipped_paths"], [])
+        bare = self.root / "archive"
+        subprocess.run(["git", "init", "-q", "--bare", bare], check=True)
+        self.put("archive/private.txt")
+        self.assertEqual(diagnose_search(bare, "needle")["status"], "no_files")
+        self.assertEqual(diagnose_search(self.root, "needle")["files_searched"], 1)
 
     def test_invalid_inputs_never_search(self):
         bad = {"pattern": ["", None, 42, "x\0", "\ud800", "p" * 4097],
