@@ -65,6 +65,58 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(diagnose_search(bare, "needle")["status"], "no_files")
         self.assertEqual(diagnose_search(self.root, "needle")["files_searched"], 1)
 
+    @unittest.skipUnless(shutil.which("git"), "Git is unavailable")
+    def test_checkout_boundaries_in_worktree_layouts(self):
+        def git(*args):
+            subprocess.run(["git", *args], check=True, capture_output=True, timeout=15)
+
+        for layout in ("bare", "wrapper", "checkout"):
+            with self.subTest(layout=layout):
+                root = self.root / layout
+                admin = {"bare": root, "wrapper": root / ".bare", "checkout": root / ".git"}[layout]
+                if layout == "checkout":
+                    git("init", "-q", root)
+                else:
+                    git("init", "-q", "--bare", admin)
+                if layout == "wrapper":
+                    self.put(root / ".git", "gitdir: .bare\n")
+                parent = root / ".worktrees" if layout == "checkout" else root
+                for branch in ("first", "second"):
+                    tree = parent / branch
+                    git("--git-dir", admin, "worktree", "add", "--orphan", "-b", branch, tree)
+                    self.put(tree / "src/hit.py")
+                    self.put(admin / "worktrees" / branch / "decoy.py")
+                self.put(admin / "modules/sub/decoy.py")
+                for path, count in ((parent, 2), (parent / "first", 1), (parent / "first/src", 1),
+                                    (parent / "first/src/hit.py", 1)):
+                    for glob in (None, "*.py"):
+                        result = diagnose_search(root, "needle", path.relative_to(root), glob)
+                        self.assertEqual(result["matching_files"], count, result)
+                        expected = [(parent / name / "src/hit.py").relative_to(root).as_posix()
+                                    for name in ("first", "second")[:count]]
+                        self.assertEqual(result["matching_paths"], expected)
+                        report = explain("needle", path, glob)
+                        self.assertEqual((report["status"], report["files_searched"]), ("matched", count))
+                self.assertEqual(diagnose_search(parent / "first", "needle")["matching_paths"], ["src/hit.py"])
+                self.assertEqual(diagnose_search(root, "needle")["matching_files"], 0 if layout == "checkout" else 2)
+
+                # An ancestor checkout can supply the same exclude file at a
+                # different depth, where only the negation would match.
+                self.put(admin / "info/exclude", "!hit.py\n/src/*.py\n")
+                self.assertEqual(explain("needle", parent / "first")["files_searched"], 0)
+                self.assertEqual(diagnose_search(parent / "first", "needle")["matching_files"], 0)
+
+    def test_partial_git_layout_and_nested_checkout_are_source(self):
+        self.put("fixture/HEAD", "sample")
+        self.put("fixture/refs/sample.py")
+        self.put("fixture/objects/sample.py")
+        self.assertEqual(diagnose_search(self.root, "needle")["matching_files"], 2)
+        self.put("fixture/config", "[core]\n\tbare = true\n")
+        self.put("fixture/project/.git/HEAD", "ref: refs/heads/main")
+        self.put("fixture/project/hit.py")
+        self.put("fixture/project/.git/modules/sub/decoy.py")
+        self.assertEqual(diagnose_search(self.root, "needle")["matching_paths"], ["fixture/project/hit.py"])
+
     def test_invalid_inputs_never_search(self):
         bad = {"pattern": ["", None, 42, "x\0", "\ud800", "p" * 4097],
                "path": ["", 1, None, "a\0b", "p" * 1025, "dir/../x", r"a\..\x", "/root",

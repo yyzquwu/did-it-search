@@ -118,19 +118,23 @@ class _Ripgrep:
         while directory not in self.metadata:
             self.remaining()
             pending.append(directory)
-            if (directory / "HEAD").is_file() and (
-                (directory / "commondir").is_file()
-                or (directory / "objects").is_dir() and (directory / "refs").is_dir()
-            ):
-                self.metadata[directory] = True
-                break
             if directory == directory.parent:
-                self.metadata[directory] = False
                 break
             directory = directory.parent
-        result = self.metadata[directory]
-        self.metadata.update(dict.fromkeys(pending, result))
-        return result
+
+        # A checkout inside a bare repo starts a new source tree. Only probe
+        # for .git where it could change the answer, once per directory.
+        metadata = self.metadata.get(directory, False)
+        for path in reversed(pending):
+            if not metadata and (path / "HEAD").is_file():
+                metadata = (
+                    (path / "commondir").is_file() and (path / "gitdir").is_file()
+                    or (path / "objects").is_dir() and (path / "refs").is_dir() and (path / "config").is_file()
+                )
+            if metadata and (path / ".git").exists():
+                metadata = False
+            self.metadata[path] = metadata
+        return metadata
 
     def remaining(self):
         remaining = self.deadline - time.monotonic()
@@ -286,7 +290,9 @@ def _names(output):
 def _files(rg, cwd, *args, paths=(".",)):
     # --ignore-file is relative to cwd and remains active even with --no-ignore.
     if cwd == rg.exclude_root and rg.exclude and "--no-ignore" not in args:
-        args = (*args, "--ignore-file", str(rg.exclude))
+        # Avoid loading the same exclude again relative to a parent checkout.
+        # The outer walk independently verifies ancestor .ignore rules.
+        args = (*args, "--no-ignore-parent", "--ignore-file", str(rg.exclude))
     code, out, err = rg.run(cwd, *_LIST, *args, *_METADATA, "--", *paths)
     if err.startswith((b"error parsing glob", b"rg: error parsing glob")):
         raise ValueError("Invalid ripgrep glob.")
@@ -671,9 +677,12 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
             # Walk applicable rules inside the workspace explicitly, independent of the host cwd.
             rg.command += ("--no-ignore-parent", "--no-ignore-global")
         base = target if directory else target.parent
-        if rg.in_metadata(base):
-            return _result("no_files", "Git metadata is outside the search scope.", 0, coverage_complete=True)
         root = _walk_root(base, workspace)
+        if (root / ".git").exists():
+            rg.metadata[root] = False
+        # A directory may contain worktrees even when its own files are metadata.
+        if not directory and rg.in_metadata(base):
+            return _result("no_files", "Git metadata is outside the search scope.", 0, coverage_complete=True)
         rg.exclude_root = root
         rg.exclude = _gitfile_exclude(root)
         glob_args = ("--glob", glob) if glob is not None else ()

@@ -54,7 +54,7 @@ Add `--json` for automation. `files_searched` is `null` if the count is unknown.
 
 Git and ripgrep can disagree. For example, Git can fold case with `core.ignoreCase` or load a repository-local `core.excludesFile`. Ripgrep can still search those files. Git supplies evidence for some skipped paths only. A complete report describes ripgrep’s scope.
 
-**In this checkout (unreleased)**, when the search root is a linked worktree, a submodule or a checkout with a separate Git directory, the tool also passes the repository’s `info/exclude` to ripgrep. It follows regular Git pointer files even when the shared directory is outside the workspace. This applies at the repository boundary used for the search, so target a nested repository directly to pick up its rules. The checkout also excludes bare and separate Git directories identified by their Git layout. The pinned 0.6.0 release can return matches in these cases.
+**In this checkout (unreleased)**, when the search root is a linked worktree, a submodule or a checkout with a separate Git directory, the tool also passes the repository’s `info/exclude` to ripgrep. It follows regular Git pointer files even when the shared directory is outside the workspace. This applies at the repository boundary used for the search, so target a nested repository directly to pick up its rules. The checkout also skips Git metadata while searching worktrees inside a bare repository. A nested `.git` file or directory marks a new checkout. A fixture with the same layout as a Git directory (including `HEAD`, `config`, `objects` and `refs`) is also skipped. The pinned 0.6.0 release can return matches in these cases.
 
 ## Use it from an agent
 
