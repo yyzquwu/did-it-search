@@ -34,10 +34,11 @@ class AgentTests(unittest.TestCase):
         linked = common / "worktrees/topic"
         linked.mkdir(parents=True)
         (linked / "commondir").write_text("../..\n")
-        tools = self.root.parent / "tools"
-        tools.mkdir()
-        shutil.copy2(shutil.which("rg"), tools)
-        with patch.dict(os.environ, PATH=str(tools)):
+        # Keep Windows launchers beside their installation while hiding Git.
+        rg = shutil.which("rg")
+        with (patch.dict(os.environ, PATH=""),
+              patch("diditsearch.agent._rg_path", return_value=rg),
+              patch("diditsearch.explain._rg_path", return_value=rg)):
             for gitdir in (common, linked, "../private-admin"):
                 self.put(".git", f"gitdir: {gitdir}\n")
                 for path, glob, count in ((".", None, 1), ("src", "*.py", 1), ("src/hit.py", None, 0)):
