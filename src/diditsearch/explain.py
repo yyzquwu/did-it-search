@@ -642,16 +642,23 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                 try:
                     files.intersection_update(_restricted(rg, outer, target, files, *flags))
                 except _FilterLimit as exc:
-                    # Walk from the outer root, never name a candidate directly to rg.
-                    # Search each verified file before another probe can exhaust the budget.
-                    filter_reason = str(exc)
+                    # Walk from the outer root so no explicit path bypasses an
+                    # ignored ancestor. Stop at direct children instead of
+                    # generating a filter for every sibling directory.
+                    groups = {}
                     for path in sorted(files):
+                        groups.setdefault(path.parent, set()).add(path)
+                    for parent, candidates in groups.items():
+                        parts = parent.relative_to(outer).parts
+                        # --max-depth still reads ignore files in child directories.
+                        children = "!" + "/*" * (len(parts) + 1) + "/"
                         try:
-                            verified = _restricted(rg, outer, path, {path}, *flags)
+                            allowed = _files(rg, outer, *flags, *_prune(parts), "--glob", children)
                         except _FilterLimit:
+                            filter_reason = str(exc)
                             continue
-                        if verified:
-                            yield from _batches([path], base, limit)
+                        files.difference_update(candidates - allowed)
+                        yield from _batches(candidates & allowed, base, limit)
                     return
             yield from _batches(files, base, limit)
 
