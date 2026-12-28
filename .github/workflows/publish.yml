@@ -109,12 +109,62 @@ jobs:
           WHEEL_SHA256: ${{ inputs.wheel_sha256 }}
           SDIST_SHA256: ${{ inputs.sdist_sha256 }}
         run: |
-          curl --fail --silent --show-error --retry 8 --retry-all-errors --retry-delay 5 \
-            https://pypi.org/pypi/did-it-search/0.6.0/json > release.json
-          jq -e --arg wheel "${WHEEL_SHA256,,}" --arg sdist "${SDIST_SHA256,,}" '
-            [.urls[] | {key: .filename, value: .digests.sha256}] | from_entries ==
-            {"did_it_search-0.6.0-py3-none-any.whl": $wheel, "did_it_search-0.6.0.tar.gz": $sdist}
-          ' release.json
+          python3 -u - <<'PY'
+          import json
+          import os
+          import re
+          from time import monotonic, sleep
+          from urllib.error import HTTPError, URLError
+          from urllib.request import Request, urlopen
+
+          expected = {
+              "did_it_search-0.6.0-py3-none-any.whl": os.environ["WHEEL_SHA256"].lower(),
+              "did_it_search-0.6.0.tar.gz": os.environ["SDIST_SHA256"].lower(),
+          }
+          deadline = monotonic() + 300
+          version_file = re.compile(r"did[-_]it[-_]search-0\.6\.0(?:-|\.[a-z])", re.I)
+
+          def wait_for(url, collection, hashes, accept):
+              request = Request(url, headers={"Accept": accept})
+              reason = "waiting for metadata"
+              while (remaining := deadline - monotonic()) > 0:
+                  try:
+                      with urlopen(request, timeout=min(15, remaining)) as response:
+                          files = json.load(response)[collection]
+                      if not isinstance(files, list):
+                          raise ValueError(f"expected a list of {collection}")
+                      missing = set(expected)
+                      for file in files:
+                          name = file["filename"]
+                          # The Simple index also lists distributions for other versions.
+                          if collection == "files" and not version_file.match(name):
+                              continue
+                          if name not in missing:
+                              raise SystemExit(f"Unexpected or duplicate file on {url}: {name}")
+                          if file[hashes]["sha256"] != expected[name]:
+                              raise SystemExit(f"SHA256 mismatch for {name} on {url}")
+                          missing.remove(name)
+                      if not missing:
+                          return
+                      reason = "missing " + ", ".join(sorted(missing))
+                  except HTTPError as error:
+                      if error.code not in (404, 408, 429) and error.code < 500:
+                          raise
+                      reason = str(error)
+                  except (URLError, TimeoutError) as error:
+                      reason = str(error)
+                  except (ValueError, KeyError, TypeError) as error:
+                      raise SystemExit(f"Invalid JSON metadata on {url}: {error}")
+                  remaining = max(0, deadline - monotonic())
+                  print(f"Waiting for {url} ({remaining:.0f}s left): {reason}")
+                  sleep(min(5, remaining))
+              raise SystemExit(f"Timed out waiting for {url}: {reason}")
+
+          wait_for("https://pypi.org/pypi/did-it-search/0.6.0/json",
+                   "urls", "digests", "application/json")
+          wait_for("https://pypi.org/simple/did-it-search/",
+                   "files", "hashes", "application/vnd.pypi.simple.v1+json")
+          PY
       - name: Try the public install in a fresh project
         shell: bash
         run: |
