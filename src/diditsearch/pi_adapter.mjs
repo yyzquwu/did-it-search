@@ -85,6 +85,32 @@ function grepArgs(request, tool) {
   return args;
 }
 
+// Pi appends one bracketed footer with these notices in this order.
+function isNotice(line) {
+  const limit = /^\[([1-9]\d*) matches /.exec(line)?.[1];
+  const notices = [
+    limit && `${limit} matches limit reached. Use limit=${2 * limit} for more, or refine pattern`,
+    '50.0KB limit reached',
+    'Some lines truncated to 500 chars. Use read tool to see full lines',
+  ].filter((notice) => notice && line.includes(notice));
+  return notices.length > 0 && line === `[${notices.join('. ')}]`;
+}
+
+function hasMatch(detail) {
+  const lines = detail.split(/\r?\n/);
+  if (lines.at(-1) === '') lines.pop();
+  if (lines.at(-2) === '' && isNotice(lines.at(-1))) lines.splice(-2);
+
+  let matched = false;
+  for (const line of lines) {
+    // Use the first delimiter: context text can itself look like a hit.
+    const row = /^.+?(?::[1-9]\d*: |-[1-9]\d*- )/.exec(line);
+    if (!row) return false;
+    if (row[0].endsWith(': ')) matched = true;
+  }
+  return matched;
+}
+
 function normalize(raw) {
   const text = raw?.content?.filter(({ type }) => type === 'text').map(({ text }) => text);
   if (!text?.length || text.some((block) => typeof block !== 'string')) {
@@ -96,11 +122,7 @@ function normalize(raw) {
     throw new Error(detail);
   }
   if (detail === 'No matches found') return { status: 'no_match', detail, raw };
-  const lines = detail.split(/\r\n|[\r\n\u2028\u2029]/);
-  if (lines.at(-1) === '') lines.pop();
-  if (lines.length && lines.every((line) => /^.+:[1-9]\d*: /.test(line))) {
-    return { status: 'matched', detail, raw };
-  }
+  if (hasMatch(detail)) return { status: 'matched', detail, raw };
   throw new Error(`Unrecognized Pi grep output: ${detail}`);
 }
 

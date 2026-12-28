@@ -3,6 +3,7 @@ import os
 import shutil
 import subprocess
 import unittest
+from itertools import combinations
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -100,7 +101,7 @@ class PiAdapterTests(unittest.TestCase):
                     "details": {"linesTruncated": True}},
         })
 
-    def test_only_complete_hit_lists_count_as_matches(self):
+    def test_mixed_replies_fail_but_miss_text_in_a_hit_is_valid(self):
         hit = "warning:1: diagnostics"
         for lines in (["No matches found", hit], [hit, "No matches found"], ["unknown", hit], [hit, "unknown"]):
             with self.subTest(lines=lines):
@@ -113,6 +114,32 @@ class PiAdapterTests(unittest.TestCase):
         detail = "app.js:1: No matches found\\r\\napp.js:2: another match\\r\\n"
         self.write_tool(f"return {{content: [{{type: 'text', text: {json.dumps(detail)}}}]}};")
         self.assertEqual(self.response()["status"], "matched")
+
+    def test_pi_context_and_limit_notices(self):
+        hit = "app.js:2: No matches found"
+        context = f"app.js-1- before\n{hit}\napp.js-3- after"
+        notices = ("100 matches limit reached. Use limit=200 for more, or refine pattern",
+                   "50.0KB limit reached", "Some lines truncated to 500 chars. Use read tool to see full lines")
+        clipped = "app.js:2: " + "x" * 500 + "... [truncated]"
+        replies = [context, "app.js:1: x\ry\u2028z",
+                   hit + "\n\n[2 matches limit reached. Use limit=4 for more, or refine pattern]"]
+        for count in range(1, 4):
+            for parts in combinations(notices, count):
+                body = clipped if notices[2] in parts else hit
+                replies.append(body + "\n\n[" + ". ".join(parts) + "]")
+        for detail in replies:
+            with self.subTest(detail=detail):
+                self.write_tool(f"return {{content: [{{type: 'text', text: {json.dumps(detail)}}}]}};")
+                out = self.response()
+                self.assertEqual((out["status"], out["detail"]), ("matched", detail))
+
+    def test_context_and_notices_cannot_supply_a_hit_or_mask_errors(self):
+        for detail in ("app.js-1- warning:1: diagnostics", "No matches found\nwarning:1: diagnostics",
+                       "app.js:1: hit\n\n[unknown]", "app.js:1: hit\n\n[50.0KB limit reached. unknown]",
+                       "app.js-1- before\n\n[50.0KB limit reached]", "No matches found\n\n[50.0KB limit reached]"):
+            with self.subTest(detail=detail):
+                self.write_tool(f"return {{content: [{{type: 'text', text: {json.dumps(detail)}}}]}};")
+                self.assertEqual(self.run_adapter().returncode, 2)
 
     def test_empty_result_keeps_native_text_with_no_skip_inference(self):
         self.write_tool(
@@ -137,6 +164,10 @@ class PiAdapterTests(unittest.TestCase):
     def test_operational_failures_and_unknown_text_are_adapter_errors(self):
         for body, message in [
             ("throw new Error('Failed to run ripgrep: access denied');", "access denied"),
+            ("throw new Error('Operation aborted');", "Operation aborted"),
+            ("throw new Error('ripgrep (rg) is not available and could not be downloaded');", "not available"),
+            ("throw new Error('ripgrep exited with code 2');", "exited with code 2"),
+            ("throw new Error('warning:1: diagnostics');", "warning:1: diagnostics"),
             ("return {content: [{type: 'text', text: 'Search failed'}]};", "Unrecognized Pi grep output"),
             ("return {content: []};", "returned no text content"),
             ("return {isError: true, content: [{type: 'text', text: 'file:1: error'}]};", "file:1: error"),
