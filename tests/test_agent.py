@@ -485,23 +485,74 @@ class AgentTests(unittest.TestCase):
                     self.assertEqual(result["matching_paths"], hits)
                     self.assertEqual(result["matching_files"], len(hits))
 
-    @patch("diditsearch.explain._GLOB_LIMIT", 1500)
-    def test_outer_batches_verify_all_candidates_before_a_miss(self):
-        self.put(".ignore", "/unrelated/\n")
+    def outer_scope(self):
+        self.put(".ignore", "/inner/excluded.py\n")
         self.put("inner/.git/HEAD", "ref: refs/heads/main")
-        self.put("inner/.gitignore", "cache-*/\n")
+        self.put("inner/.gitignore", "cache-*/\nwide*\n")
         for i in range(40):
             (self.root / "inner" / f"cache-generated-directory-with-a-long-name-{i}").mkdir()
+        self.enterContext(patch("diditsearch.explain._ARG_LIMIT", 1200))
+        self.enterContext(patch("diditsearch.explain._GLOB_LIMIT", 1500))
+
+    def test_outer_wide_ignored_siblings_leave_room_for_hit(self):
+        self.outer_scope()
+        self.put("inner/main.py", "NEEDLE")
+        self.put("inner/excluded.py")
+        for i in range(60):
+            self.put(f"inner/wide-generated-file-with-a-long-name-{i}")
+        with patch("diditsearch.explain._OUTPUT_LIMIT", 1000):
+            self.assertEqual(explain("NEEDLE", self.root / "inner")["status"], "matched")
+            hit = self.check("matched", None, "report_match", "inner", ignore_case=True, complete=False)
+            self.assertEqual(hit["matching_paths"], ["inner/main.py"])
+            self.check("partial", None, "narrow_scope", "inner", complete=False)
+
+    def test_outer_miss_requires_final_inventory(self):
+        self.outer_scope()
+        self.put("inner/main.py", "other")
+        run = _Ripgrep.run
+
+        def interrupt(rg, cwd, *args, **kwargs):
+            if args[:4] == ("--files", "--null", "--no-ignore", "--hidden"):
+                if failure == "warning":
+                    return 0, b"", b"warning"
+                if failure == "exit":
+                    return 2, b"", b""
+                rg.left = 1
+            return run(rg, cwd, *args, **kwargs)
+
+        with patch.object(_Ripgrep, "run", interrupt):
+            for failure in ("warning", "exit", "output"):
+                with self.subTest(failure=failure):
+                    self.check("partial", 1, "narrow_scope", "inner", complete=False)
+
+    def test_outer_vanished_candidate_is_not_ignored(self):
+        self.outer_scope()
+        file = self.put("inner/main.py")
+        self.put("inner/other.py", "other")
+        run = _Ripgrep.run
+
+        def remove_before_walk(rg, cwd, *args, **kwargs):
+            if "--no-ignore-vcs" in args:
+                file.unlink(missing_ok=True)
+            return run(rg, cwd, *args, **kwargs)
+
+        with patch.object(_Ripgrep, "run", remove_before_walk):
+            report = self.check("partial", None, "narrow_scope", "inner", complete=False)
+        self.assertEqual(report["skipped_paths"], [])
+
+    def test_outer_batches_verify_all_candidates_before_a_miss(self):
+        self.outer_scope()
+        for i in range(40):
             self.put(f"inner/file [{i:02}] with spaces.py", "other")
         self.put("inner/cache-bad/.ignore", "[z-a]\n")
         last = "inner/" + "z" * 50 + ".py"
         self.put(last)
-        with patch("diditsearch.explain._ARG_LIMIT", 1200):
-            self.assertEqual(explain("needle", self.root / "inner")["status"], "matched")
-            self.check("matched", 41, "report_match", "inner")
-            self.check("no_match", 41, "report_scoped_miss", "inner", pattern="absent")
-            self.put(".ignore", f"/{last}\n")
-            self.check("partial", 40, "review_file", "inner")
+        self.assertEqual(explain("needle", self.root / "inner")["status"], "matched")
+        self.check("matched", 41, "report_match", "inner")
+        self.check("matched", 41, "report_match", "inner", pattern="NEEDLE", ignore_case=True)
+        self.check("no_match", 41, "report_scoped_miss", "inner", pattern="absent")
+        self.put(".ignore", f"/{last}\n")
+        self.check("partial", 40, "review_file", "inner")
 
     @patch("diditsearch.explain._GLOB_LIMIT", 1500)
     def test_outer_filters_exceed_spill_budget(self):

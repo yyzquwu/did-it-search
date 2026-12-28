@@ -420,6 +420,38 @@ def _restricted(rg, root, target, eligible, *flags):
     return eligible & _files(rg, root, *flags, *opts)
 
 
+def _outer_group(rg, outer, parent, candidates, flags):
+    # Stay rooted above the ignore rules. A positive glob or an explicit
+    # path would override exclusions. Prune child directories before rg
+    # reads their rules, then exclude non-candidates at this depth.
+    parts = parent.relative_to(outer).parts
+    prefix = "!" + "/*" * len(parts) + "/"
+    opts = [*_prune(parts), "--glob", prefix + "*/"]
+    size = _arg_size((*rg.command, *_LIST, *flags, *opts, *_METADATA, "--", "."))
+    with os.scandir(parent) as entries:
+        for entry in entries:
+            rg.remaining()
+            if entry.is_dir(follow_symlinks=False) or parent / entry.name in candidates:
+                continue
+            rule = prefix + _literal_glob(entry.name)
+            size += _arg_size(("--glob", rule)) + 2
+            if size > _ARG_LIMIT or rule.rstrip() != rule or re.search(r"[\ud800-\udfff]", rule):
+                raise _FilterLimit("Too many sibling filters.")
+            opts.extend(("--glob", rule))
+    return _files(rg, outer, *flags, *opts)
+
+
+def _probe_files(rg, outer, candidates, flags):
+    # Search each verified file before the next probe can exhaust the budget.
+    for path in sorted(candidates)[:_PROCESS_LIMIT]:
+        rg.remaining()
+        try:
+            if _restricted(rg, outer, path, {path}, *flags):
+                yield path
+        except _FilterLimit:
+            continue
+
+
 def _batches(files, base, limit):
     batch, used = [], 0
     for path in sorted(files):
@@ -634,31 +666,34 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         limit = _ARG_LIMIT - _arg_size((*rg.command, *_SCAN, "--files-with-matches", *literal, "--")) - 128
 
         filter_reason = None
+        used_fallback = False
 
         def verified_batches(files):
-            nonlocal filter_reason
+            nonlocal filter_reason, used_fallback, incomplete
             # A Git boundary resets Git rules, but outer ripgrep rules still apply.
             if files and outer is not None:
                 flags = ("--hidden", "--no-ignore-vcs")
                 try:
                     files.intersection_update(_restricted(rg, outer, target, files, *flags))
                 except _FilterLimit as exc:
-                    # Walk from the outer root so no explicit path bypasses an
-                    # ignored ancestor. Stop at direct children instead of
-                    # generating a filter for every sibling directory.
+                    used_fallback = True
                     groups = {}
                     for path in sorted(files):
                         groups.setdefault(path.parent, set()).add(path)
                     for parent, candidates in groups.items():
-                        parts = parent.relative_to(outer).parts
-                        # --max-depth still reads ignore files in child directories.
-                        children = "!" + "/*" * (len(parts) + 1) + "/"
                         try:
-                            allowed = _files(rg, outer, *flags, *_prune(parts), "--glob", children)
+                            allowed = _outer_group(rg, outer, parent, candidates, flags)
                         except _FilterLimit:
+                            # A wide directory can exhaust the output budget
+                            # before the first hit. Preserve single-file probes.
                             filter_reason = str(exc)
+                            for path in _probe_files(rg, outer, candidates, flags):
+                                yield from _batches([path], base, limit)
                             continue
-                        files.difference_update(candidates - allowed)
+                        excluded = candidates - allowed
+                        if any(not path.is_file() for path in excluded):
+                            incomplete = True
+                        files.difference_update(excluded)
                         yield from _batches(candidates & allowed, base, limit)
                     return
             yield from _batches(files, base, limit)
@@ -730,6 +765,8 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
             rg.remaining()
         except (_Incomplete, OSError) as exc:
             _record_incomplete(matches, exc)
+            if used_fallback and not matched:
+                raise _Incomplete(str(exc)) from exc
             extra_detail = f" Exclusion examples incomplete: {exc}"
     except (FileNotFoundError, NotADirectoryError):
         if target is None:
