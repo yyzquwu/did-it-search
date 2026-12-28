@@ -3,7 +3,6 @@
 import argparse
 import asyncio
 import json
-import os
 import sys
 from importlib.metadata import version
 
@@ -87,23 +86,8 @@ async def _serve(root):
             result = await asyncio.to_thread(_call, name, arguments, root)
         return [TextContent(type="text", text=json.dumps(result, separators=(",", ":")))], result
 
-    class Replies:
-        def send(self, operation, *args):
-            try:
-                return operation(*args)
-            except BrokenPipeError:
-                # Discard pending replies and the interpreter's final flush until stdin reaches EOF.
-                with open(os.devnull, "w") as sink:
-                    os.dup2(sink.fileno(), sys.stdout.fileno())
-
-        def write(self, text):
-            return self.send(sys.stdout.write, text)
-
-        def flush(self):
-            self.send(sys.stdout.flush)
-
     sys.stdout.reconfigure(encoding="utf-8", newline="\n")
-    async with stdio_server(stdout=anyio.wrap_file(Replies())) as streams:
+    async with stdio_server(stdout=anyio.wrap_file(sys.stdout)) as streams:
         await server.run(*streams, server.create_initialization_options())
 
 
