@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from diditsearch.agent import diagnose_search
-from diditsearch.explain import _explain, _Ripgrep, explain
+from diditsearch.explain import _explain, _prune, _Ripgrep, explain
 
 
 class AgentTests(unittest.TestCase):
@@ -463,6 +463,9 @@ class AgentTests(unittest.TestCase):
         self.put("inner/.gitignore", "cache-*/\n")
         self.put("inner/decoy.py", "needle excluded")
         self.put("inner/cache-ignored/hidden.py", "needle excluded")
+        self.put("inner/-", "needle excluded\0")
+        for i in range(40):
+            self.put(f"inner/file {i:02}.py", "other")
         self.put("inner/main.py")
         for i in range(30):
             (self.root / "inner" / f"cache-generated-directory-with-a-long-name-{i}{suffix}").mkdir()
@@ -482,18 +485,176 @@ class AgentTests(unittest.TestCase):
                     self.assertEqual(result["matching_paths"], hits)
                     self.assertEqual(result["matching_files"], len(hits))
 
+    def outer_scope(self):
+        self.put(".ignore", "/inner/excluded.py\n")
+        self.put("inner/.git/HEAD", "ref: refs/heads/main")
+        self.put("inner/.gitignore", "cache-*/\nwide*\n")
+        for i in range(40):
+            (self.root / "inner" / f"cache-generated-directory-with-a-long-name-{i}").mkdir()
+        self.enterContext(patch("diditsearch.explain._ARG_LIMIT", 1200))
+        self.enterContext(patch("diditsearch.explain._GLOB_LIMIT", 1500))
+
+    def test_outer_first_probe_precedes_planning_and_long_names_use_groups(self):
+        self.outer_scope()
+        self.put("inner/a")
+        last = "z" * 60
+        self.put("inner/b", "other")
+        self.put("inner/" + last)
+        with patch("diditsearch.explain._prune", wraps=_prune) as prune:
+            result = self.check("matched", 3, "report_match", "inner")
+        self.assertEqual(result["matching_paths"], ["inner/a", "inner/" + last])
+        self.assertFalse(any(last in call.args[0] for call in prune.call_args_list))
+
+    def test_outer_retries_failed_groups_in_order(self):
+        self.outer_scope()
+        for name in "abc":
+            self.put("inner/" + name)
+        run = _Ripgrep.run
+
+        def fail_group(rg, cwd, *args, **kwargs):
+            if phase in args and len(args[args.index("--") + 1:]) > 1:
+                return 2, b"", b"unreadable"
+            return run(rg, cwd, *args, **kwargs)
+
+        with patch.object(_Ripgrep, "run", fail_group):
+            for phase in ("--files-without-match", "--files-with-matches"):
+                with self.subTest(phase=phase):
+                    result = self.check("matched", 3, "report_match", "inner")
+                    self.assertEqual(result["matching_paths"], ["inner/a", "inner/b", "inner/c"])
+
+    @unittest.skipIf(os.name == "nt", "Uses POSIX read permissions")
+    def test_outer_mixed_permissions_preserve_late_hit(self):
+        self.outer_scope()
+        for i in range(23):
+            path = self.put(f"inner/f{i:02}", "needle" if i == 22 else "other")
+            if i % 2:
+                path.chmod(0)
+                if os.access(path, os.R_OK):
+                    self.skipTest("Current user can read mode-zero files")
+        self.assertEqual(explain("needle", self.root / "inner")["status"], "matched")
+
+    def test_outer_order_keeps_nested_hit_before_later_siblings(self):
+        self.outer_scope()
+        self.put("inner/a", "other")
+        self.put("inner/b/hit")
+        for i in range(8):
+            self.put(f"inner/z{i}", "other")
+        for parent in ("inner", "inner/b"):
+            for i in range(50):
+                self.put(f"{parent}/wide-generated-file-with-a-long-name-{i}")
+        with patch("diditsearch.explain._PROCESS_LIMIT", 9):
+            result = self.check("matched", None, "report_match", "inner", complete=False)
+        self.assertEqual(result["matching_paths"], ["inner/b/hit"])
+
+    @unittest.skipIf(os.name == "nt", "Windows disallows tabs in filenames")
+    def test_outer_skipped_names_do_not_spend_processes(self):
+        self.outer_scope()
+        for i in range(12):
+            self.put("inner/" + "a" * 50 + f"\t{i}", "other")
+        self.put("inner/hit")
+        for i in range(50):
+            self.put(f"inner/wide-generated-file-with-a-long-name-{i}")
+        with patch("diditsearch.explain._PROCESS_LIMIT", 8):
+            result = self.check("matched", None, "report_match", "inner", complete=False)
+        self.assertEqual(result["matching_paths"], ["inner/hit"])
+
+    def test_outer_dense_listing_keeps_first_hit(self):
+        self.outer_scope()
+        self.put("inner/a")
+        for i in range(40):
+            self.put(f"inner/z-generated-file-{i:02}", "other")
+        with patch("diditsearch.explain._OUTPUT_LIMIT", 1400):
+            self.assertEqual(explain("needle", self.root / "inner")["status"], "matched")
+
+    def test_outer_sibling_exclusions_can_spill(self):
+        self.outer_scope()
+        for i in range(20):
+            self.put(f"inner/wide-generated-file-with-a-long-name-{i}")
+            self.put(f"inner/f{i:02}", "other")
+        self.put("inner/z")
+        # Five growing groups, plus inventories. Singles would take over 60.
+        self.enterContext(patch("diditsearch.explain._GLOB_LIMIT", 2000))
+        with patch("diditsearch.explain._PROCESS_LIMIT", 20):
+            result = self.check("matched", 21, "report_match", "inner")
+        self.assertEqual(result["matching_paths"], ["inner/z"])
+
+    def test_outer_wide_ignored_siblings_leave_room_for_hit(self):
+        self.outer_scope()
+        self.put("inner/main.py", "NEEDLE")
+        self.put("inner/excluded.py")
+        for i in range(60):
+            self.put(f"inner/wide-generated-file-with-a-long-name-{i}")
+        with patch("diditsearch.explain._OUTPUT_LIMIT", 1000):
+            self.assertEqual(explain("NEEDLE", self.root / "inner")["status"], "matched")
+            hit = self.check("matched", 1, "report_match", "inner", ignore_case=True, complete=False)
+            self.assertEqual(hit["matching_paths"], ["inner/main.py"])
+            self.check("partial", 1, "narrow_scope", "inner", complete=False)
+
+    def test_outer_miss_requires_final_inventory(self):
+        self.outer_scope()
+        self.put("inner/main.py", "other")
+        run = _Ripgrep.run
+
+        def interrupt(rg, cwd, *args, **kwargs):
+            if args[:4] == ("--files", "--null", "--no-ignore", "--hidden"):
+                if failure == "warning":
+                    return 0, b"", b"warning"
+                if failure == "exit":
+                    return 2, b"", b""
+                rg.left = 1
+            return run(rg, cwd, *args, **kwargs)
+
+        with patch.object(_Ripgrep, "run", interrupt):
+            for failure in ("warning", "exit", "output"):
+                with self.subTest(failure=failure):
+                    self.check("partial", 1, "narrow_scope", "inner", complete=False)
+
+    def test_outer_vanished_candidate_is_not_ignored(self):
+        self.outer_scope()
+        file = self.put("inner/main.py")
+        self.put("inner/other.py", "other")
+        run = _Ripgrep.run
+
+        def remove_before_walk(rg, cwd, *args, **kwargs):
+            if "--no-ignore-vcs" in args:
+                file.unlink(missing_ok=True)
+            return run(rg, cwd, *args, **kwargs)
+
+        with patch.object(_Ripgrep, "run", remove_before_walk):
+            report = self.check("partial", None, "narrow_scope", "inner", complete=False)
+        self.assertEqual(report["skipped_paths"], [])
+
+    def test_outer_batches_verify_all_candidates_before_a_miss(self):
+        self.outer_scope()
+        for i in range(40):
+            self.put(f"inner/file [{i:02}] with spaces.py", "other")
+        self.put("inner/cache-bad/.ignore", "[z-a]\n")
+        last = "inner/" + "z" * 50 + ".py"
+        self.put(last)
+        # Allow that probe to spill while still forcing the outer fallback.
+        self.enterContext(patch("diditsearch.explain._GLOB_LIMIT", 4000))
+        for i in range(60):
+            (self.root / "inner" / f"cache-extra-generated-directory-with-a-long-name-{i}").mkdir()
+        self.assertEqual(explain("needle", self.root / "inner")["status"], "matched")
+        self.check("matched", 41, "report_match", "inner")
+        self.check("matched", 41, "report_match", "inner", pattern="NEEDLE", ignore_case=True)
+        self.check("no_match", 41, "report_scoped_miss", "inner", pattern="absent")
+        self.put(".ignore", f"/{last}\n")
+        self.check("partial", 40, "review_file", "inner")
+
     @patch("diditsearch.explain._GLOB_LIMIT", 1500)
     def test_outer_filters_exceed_spill_budget(self):
-        self.put("inner/" + "a" * 50 + ".py", "needle excluded")
+        self.put("inner/" + "a" * 50 + "/file.py", "needle excluded")
         self.check_outer_filter_fallback("", "Too many directory filters.")
 
     @unittest.skipIf(os.name == "nt", "Windows disallows tabs in filenames")
     def test_outer_filters_cannot_encode_tabs(self):
+        self.put("inner/" + "a" * 50 + "\t/file.py", "needle excluded")
         self.check_outer_filter_fallback("\t", "Cannot encode directory filters as single-line globs.")
 
     @unittest.skipIf(os.name == "nt", "Windows disallows tabs in filenames")
     def test_outer_filters_skip_unencodable_candidate_before_hit(self):
-        self.put("inner/" + "a" * 151 + "\t.py", "needle excluded")
+        self.put("inner/" + "a" * 151 + "\t/file.py", "needle excluded")
         self.check_outer_filter_fallback("\t", "Cannot encode directory filters as single-line globs.")
 
     def test_nested_replay_only_budgets_matching_hidden_names(self):

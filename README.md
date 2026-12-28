@@ -47,6 +47,7 @@ The report shows up to three skipped paths. A directory can represent many files
 
 Add `--json` for automation. `files_searched` is `null` if the count is unknown. `skipped_paths` contains the examples and `follow_up_argv` holds the optional command as arguments. Printed commands use PowerShell on Windows and shell quoting on Unix. A `partial` result can have `coverage_complete: true` when the command accounted for all exclusions.
 
+- **Live files.** Searches run without a snapshot, so moving text between batches can hide a match and replacing a file with a symlink can redirect a read even with complete coverage.
 - **Ignore rules.** The command respects them even for an explicit filename or a positive glob. It can count excluded paths by name without opening their contents. An uncertain rule is reported as `null`.
 - **Hidden and binary files.** To inspect a hidden directory such as `.github/workflows`, name it directly. Eligible empty files count as searched. Binary detection looks for NUL bytes after ripgrep decodes the input.
 - **Large trees.** The default time budget is five seconds. Try `--timeout 15` for a longer search. Narrow the path if counting exclusions exhausts the 4 MiB output or process budget. A confirmed match survives an incomplete count.
