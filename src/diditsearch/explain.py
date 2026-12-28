@@ -49,6 +49,17 @@ class ExplainReport(TypedDict):
     coverage_complete: bool
 
 
+class _Matches:
+    def __init__(self):
+        self.count = 0
+        self.paths = []
+
+    def add(self, base, hits):
+        # Each batch has distinct paths. Hidden candidates are deferred to a separate pass.
+        self.count += len(hits)
+        self.paths = nsmallest(_EXAMPLE_LIMIT, chain(self.paths, (base / p for p in hits)))
+
+
 class _Incomplete(Exception):
     pass
 
@@ -618,7 +629,7 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                 hits = _names(out)
                 matched |= bool(hits)
                 if matches is not None and hits:
-                    matches[:] = nsmallest(_EXAMPLE_LIMIT, chain(matches, (base / p for p in hits)))
+                    matches.add(base, hits)
                 searched += len(paths)
                 incomplete |= code not in (0, 1) or bool(err)
         if incomplete:

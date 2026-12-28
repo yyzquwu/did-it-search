@@ -60,7 +60,7 @@ class AgentTests(unittest.TestCase):
         opts.setdefault("timeout", 20)
         result = diagnose_search(self.root, pattern, path, glob, **opts)
         self.assertEqual(set(result), {"schema_version", "status", "coverage_complete", "files_searched",
-                                       "matching_paths", "skipped_paths", "next_step"})
+                                       "matching_files", "matching_paths", "skipped_paths", "next_step"})
         self.assertEqual((result["schema_version"], result["status"], result["files_searched"],
                           result["coverage_complete"], result["next_step"]["action"]),
                          (1, status, count, complete, action), result)
@@ -75,7 +75,8 @@ class AgentTests(unittest.TestCase):
         result = self.check("matched", 2, "report_match", pattern="-needle[.]\nprivate")
         self.assertEqual(result["matching_paths"], ["src/a.py"])
         self.assertNotIn("needle", json.dumps(result))
-        self.check("no_match", 2, "report_scoped_miss", pattern="Needle")
+        miss = self.check("no_match", 2, "report_scoped_miss", pattern="Needle")
+        self.assertEqual(miss["matching_files"], 0)
         self.check("no_match", 2, "report_scoped_miss", pattern="-needle.", glob="*.py")
 
     def test_matching_paths_use_existing_search_and_cap_examples(self):
@@ -83,9 +84,30 @@ class AgentTests(unittest.TestCase):
             self.put(f"lib/{i}.py", "needle private text")
         self.put("lib/.ignore", "0.py\n")
         result = self.check("matched", 4, "report_match", "lib", "*.py")
+        self.assertEqual(result["matching_files"], 4)
         self.assertEqual(result["matching_paths"], ["lib/1.py", "lib/2.py", "lib/3.py"])
         self.assertNotIn("private", json.dumps(result))
         self.assertEqual(result["skipped_paths"][0]["path"], "lib/0.py")
+
+    def test_matching_files_across_batches_and_at_process_limit(self):
+        for i in range(40):
+            self.put(f"{i:02}-{'x' * 80}.py", "needle\nneedle")
+        with patch("diditsearch.explain._ARG_LIMIT", 1000):
+            result = self.check("matched", 40, "report_match")
+            self.assertEqual(result["matching_files"], 40)
+            with patch("diditsearch.explain._PROCESS_LIMIT", 3):
+                partial = self.check("matched", None, "report_match", complete=False)
+            self.assertGreater(partial["matching_files"], 3)
+            self.assertLess(partial["matching_files"], 40)
+            self.assertEqual(partial["matching_paths"], result["matching_paths"])
+
+    @unittest.skipIf(os.name == "nt", "Requires POSIX filenames and long paths")
+    def test_matching_files_includes_withheld_paths(self):
+        self.put("unsafe:name")
+        self.put(("x" * 128 + "/") * 8 + "caller.py")
+        result = self.check("matched", 2, "report_match")
+        self.assertEqual(result["matching_files"], 2)
+        self.assertEqual(result["matching_paths"], [])
 
     def test_nested_repository_keeps_workspace_ignore_rules(self):
         self.put("pkg/.git/HEAD", "ref: refs/heads/main")
@@ -142,6 +164,7 @@ class AgentTests(unittest.TestCase):
         self.put("pkg/src/other.py", "decoy")
         self.put("pkg/src/blocked/decoy.py", "decoy")
         result = self.check("matched", 3, "report_match", "pkg/src")
+        self.assertEqual(result["matching_files"], 2)
         self.assertEqual(result["matching_paths"], ["pkg/src/.hit", "pkg/src/caller.py"])
         self.check("matched", 1, "report_match", "pkg/src/caller.py")
         self.check("partial", 3, "review_file", "pkg/src", pattern="decoy")
@@ -212,6 +235,7 @@ class AgentTests(unittest.TestCase):
         for name in ("x", "y", "z"):
             self.put(f"src/{name}.py")
         result = self.check("matched", 6, "report_match", "src", "*.py")
+        self.assertEqual(result["matching_files"], 6)
         self.assertEqual(result["matching_paths"], ["src/.allowed/.caller.py", "src/.allowed/also.py",
                                                     "src/generated/caller.py"])
         self.assertEqual([(p["path"], p["kind"]) for p in result["skipped_paths"]],
@@ -411,7 +435,8 @@ class AgentTests(unittest.TestCase):
 
     def test_incomplete_accounting_preserves_status(self):
         self.put("visible")
-        self.check("partial", None, "narrow_scope", timeout=1e-10, complete=False)
+        interrupted = self.check("partial", None, "narrow_scope", timeout=1e-10, complete=False)
+        self.assertEqual(interrupted["matching_files"], 0)
         with patch("diditsearch.explain._PROCESS_LIMIT", 4):
             self.check("matched", 1, "report_match", complete=False)
             self.check("no_match", 1, "narrow_scope", pattern="absent", complete=False)

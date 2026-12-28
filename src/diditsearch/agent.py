@@ -2,7 +2,7 @@
 
 import os
 
-from .explain import _explain, _path, _rg_path
+from .explain import _explain, _Matches, _path, _rg_path
 
 
 def _relative(name):
@@ -78,9 +78,9 @@ def diagnose_search(root, pattern, path=".", glob=None, *, timeout=5.0) -> dict:
 
     root, target, rel = _scope(root, path)
     base = rel if target.is_dir() else rel.parent
-    matches = []
+    matches = _Matches()
     report = _explain(pattern, target, glob, timeout=timeout, executable=_rg_path(), workspace=root, matches=matches)
-    hits = [p.relative_to(root).as_posix() for p in matches if p.is_relative_to(root)]
+    hits = [p.relative_to(root).as_posix() for p in matches.paths if p.is_relative_to(root)]
     skipped = []
     for item in report["skipped_paths"]:
         name = (base / item["path"]).as_posix()
@@ -88,5 +88,5 @@ def diagnose_search(root, pattern, path=".", glob=None, *, timeout=5.0) -> dict:
             skipped.append({"path": name, "kind": item["kind"], "is_dir": item["is_dir"]})
     return {"schema_version": 1, "status": report["status"], "coverage_complete": report["coverage_complete"],
             "files_searched": report["files_searched"], "skipped_paths": skipped,
-            "matching_paths": [p for p in hits if len(p) <= 1024 and _relative(p)],
+            "matching_files": matches.count, "matching_paths": [p for p in hits if len(p) <= 1024 and _relative(p)],
             "next_step": _next(report, rel.as_posix(), glob, skipped)}
