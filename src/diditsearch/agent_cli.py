@@ -17,7 +17,7 @@ _REVIEW_IGNORE_RULES = (
 )
 _TOOLS = {
     "diagnose_search": (
-        "Check what a case-sensitive literal search covered. Paths are workspace-relative. "
+        "Check what a literal search covered (case-sensitive by default). Paths are workspace-relative. "
         f"{_MATCHING_FILES} "
         "skipped_paths_withheld flags sampled skipped paths rejected by the output filter, "
         "and its absence does not mean every skipped name is listed. "
@@ -27,6 +27,8 @@ _TOOLS = {
          "path": {"type": "string", "minLength": 1, "maxLength": 1024, "default": "."},
          "glob": {"type": ["string", "null"], "minLength": 1, "maxLength": 512,
                   "description": "Relative to the requested directory, or to the workspace for an explicit file."},
+         "ignore_case": {"type": "boolean", "default": False,
+                         "description": "Ignore case in the literal pattern only. Glob matching is unchanged."},
          "timeout": {"type": "number", "exclusiveMinimum": 0, "maximum": 30, "default": 5}},
         ["pattern"],
         {"status": {"enum": ["matched", "no_match", "no_files", "missing_path", "partial", "error"]},

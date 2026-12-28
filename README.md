@@ -76,6 +76,8 @@ For a local [MCP](https://modelcontextprotocol.io/specification/2025-11-25/serve
 - If directory filters exceed the command-line limit, the tool passes the globs to ripgrep in a private temporary file (up to 1 MiB). When an outer Git rule hides a nested repository, it can also replay the applicable ignore rules against up to 256 empty placeholder files named after ambiguous paths. It removes temporary files after the check. If a limit interrupts the search, treat coverage as incomplete.
 - `--describe` prints the same tool schemas as MCP. `--call` reads one UTF-8 JSON object up to 64 KiB and exits 0 for a diagnostic. Inspect `status`, including `partial` and `error`. Invalid arguments exit 2. Python integrations can call `diditsearch.agent.diagnose_search(root, pattern, path=".", glob=None, timeout=5)`.
 
+In this checkout (unreleased), agent calls also accept `ignore_case` (boolean, default `false`). For example, `{"pattern":"cache_ttl","ignore_case":true}` also matches `Cache_Ttl` and `CACHE_TTL`. This applies only to literal text. The pinned PyPI version above requires case-sensitive searches.
+
 ## Test a search tool
 
 I use the fixtures to check both sides of a change. A fix that finds a missing caller by searching a broader directory can also return a match outside the requested scope.
