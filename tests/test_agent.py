@@ -213,6 +213,14 @@ class AgentTests(unittest.TestCase):
             self.check("matched", None, "report_match", "pkg/src", complete=False)
             self.check("partial", None, "narrow_scope", "pkg/src", pattern="absent", complete=False)
 
+    def test_narrower_path_avoids_malformed_rule_outside_glob(self):
+        self.put("good/main.py")
+        self.put("other/.ignore", "build/{\n")
+        result = self.check("partial", None, "review_ignore_rules", ".", "good/*.py", complete=False)
+        self.assertEqual(result["next_step"], {"action": "review_ignore_rules", "requires_approval": True})
+        hit = self.check("matched", 1, "report_match", "good", complete=True)
+        self.assertEqual(hit["matching_paths"], ["good/main.py"])
+
     def test_hidden_accounting_retains_ignore_failure(self):
         self.put(".gitignore", "src/\n")
         self.put("src/.ignore", "!.cache/\nbuild/{\n")

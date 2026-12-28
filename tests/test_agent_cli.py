@@ -37,7 +37,11 @@ class AgentCliTests(unittest.TestCase):
         output = tools[0]["outputSchema"]
         self.assertNotIn("skipped_paths_withheld", output["required"])
         self.assertIs(output["properties"]["skipped_paths_withheld"]["const"], True)
-        self.assertIn("review_ignore_rules", tools[0]["description"])
+        for description in (tools[0]["description"], output["properties"]["next_step"]["description"]):
+            self.assertIn("review_ignore_rules", description)
+            self.assertIn("folder the glob does not select", description)
+            self.assertIn("Ask before reviewing the rule", description)
+            self.assertIn("search a narrower path", description)
         self.assertIn("sampled skipped paths", tools[0]["description"])
         self.assertIn("output filter", tools[0]["description"])
         self.assertIn("matching_files", output["required"])
