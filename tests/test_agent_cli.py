@@ -38,6 +38,8 @@ class AgentCliTests(unittest.TestCase):
         self.assertNotIn("skipped_paths_withheld", output["required"])
         self.assertIs(output["properties"]["skipped_paths_withheld"]["const"], True)
         self.assertIn("review_ignore_rules", tools[0]["description"])
+        self.assertIn("sampled skipped paths", tools[0]["description"])
+        self.assertIn("output filter", tools[0]["description"])
         self.assertIn("matching_files", output["required"])
         self.assertEqual(output["properties"]["matching_files"]["type"], "integer")
         call = [*self.scope, "--call", TOOL]

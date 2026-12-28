@@ -208,9 +208,42 @@ class AgentTests(unittest.TestCase):
         self.put("pkg/src/main.py")
         result = self.check("matched", 1, "report_match", "pkg/src")
         self.assertEqual(result["matching_paths"], ["pkg/src/main.py"])
+        self.check("partial", 1, "review_file", "pkg/src", pattern="absent")
         with patch("diditsearch.explain._NESTED_LIMIT", 0):
             self.check("matched", None, "report_match", "pkg/src", complete=False)
             self.check("partial", None, "narrow_scope", "pkg/src", pattern="absent", complete=False)
+
+    def test_hidden_accounting_retains_ignore_failure(self):
+        self.put(".gitignore", "src/\n")
+        self.put("src/.ignore", "!.cache/\nbuild/{\n")
+        self.put("src/.cache/caller.py")
+        result = self.check("no_files", 0, "review_ignore_rules", "src", "*.py", complete=False)
+        self.assertEqual(result["next_step"], {"action": "review_ignore_rules", "requires_approval": True})
+        self.assertNotIn("build/{", json.dumps(result))
+
+    def test_nested_replay_retains_ignore_failure_and_searches_verified_files(self):
+        self.put(".gitignore", "/pkg/\n")
+        self.put(".ignore", "!pkg/src/.cache/\n")
+        self.put("pkg/.git/HEAD", "ref: refs/heads/main")
+        self.put("pkg/src/.cache/.ignore", "build/{\n")
+        self.put("pkg/src/.cache/decoy.py")
+        self.put("pkg/src/main.py")
+        hit = self.check("matched", None, "report_match", "pkg/src", complete=False)
+        self.assertEqual(hit["matching_paths"], ["pkg/src/main.py"])
+        self.assertEqual(hit["matching_files"], 1)
+        for limit in (64, 4, 3):
+            # The fourth process replays the rules. A later limit cannot undo that diagnosis.
+            action = "review_ignore_rules" if limit >= 4 else "narrow_scope"
+            with self.subTest(limit=limit), patch("diditsearch.explain._PROCESS_LIMIT", limit):
+                result = self.check("partial", None, action, "pkg/src", pattern="absent", complete=False)
+                if limit >= 4:
+                    self.assertTrue(result["next_step"]["requires_approval"])
+
+    @unittest.skipIf(os.name == "nt", "Requires a colon in a directory name")
+    def test_ambiguous_ignore_diagnostic_keeps_generic_advice(self):
+        self.put("dir:x/.ignore", "build/{\n")
+        self.put("dir:x/caller.py")
+        self.check("partial", None, "narrow_scope", complete=False)
 
     def test_empty_missing_bad_and_excluded(self):
         self.check("no_files", 0, "review_scope")
