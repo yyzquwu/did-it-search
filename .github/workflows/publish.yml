@@ -104,6 +104,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Verify both distributions on PyPI
+        timeout-minutes: 5
         shell: bash
         env:
           WHEEL_SHA256: ${{ inputs.wheel_sha256 }}
@@ -113,16 +114,21 @@ jobs:
           import json
           import os
           import re
+          from http.client import IncompleteRead
           from time import monotonic, sleep
           from urllib.error import HTTPError, URLError
           from urllib.request import Request, urlopen
 
+          version = "0.6.0"
           expected = {
-              "did_it_search-0.6.0-py3-none-any.whl": os.environ["WHEEL_SHA256"].lower(),
-              "did_it_search-0.6.0.tar.gz": os.environ["SDIST_SHA256"].lower(),
+              f"did_it_search-{version}-py3-none-any.whl": os.environ["WHEEL_SHA256"].lower(),
+              f"did_it_search-{version}.tar.gz": os.environ["SDIST_SHA256"].lower(),
           }
-          deadline = monotonic() + 300
-          version_file = re.compile(r"did[-_]it[-_]search-0\.6\.0(?:-|\.[a-z])", re.I)
+          deadline = monotonic() + 295
+          # Match the version up to a wheel tag or archive extension, excluding e.g. .post1.
+          version_file = re.compile(
+              r"did[._-]+it[._-]+search-" + re.escape(version) + r"(?:-|$|\.(?:tar\.)?[a-z][a-z0-9]*$)", re.I
+          )
 
           def wait_for(url, collection, hashes, accept):
               request = Request(url, headers={"Accept": accept})
@@ -145,13 +151,16 @@ jobs:
                               raise SystemExit(f"SHA256 mismatch for {name} on {url}")
                           missing.remove(name)
                       if not missing:
+                          if monotonic() >= deadline:
+                              reason = "metadata arrived too late"
+                              break
                           return
                       reason = "missing " + ", ".join(sorted(missing))
                   except HTTPError as error:
                       if error.code not in (404, 408, 429) and error.code < 500:
                           raise
                       reason = str(error)
-                  except (URLError, TimeoutError) as error:
+                  except (URLError, TimeoutError, ConnectionError, IncompleteRead) as error:
                       reason = str(error)
                   except (ValueError, KeyError, TypeError) as error:
                       raise SystemExit(f"Invalid JSON metadata on {url}: {error}")
@@ -160,7 +169,7 @@ jobs:
                   sleep(min(5, remaining))
               raise SystemExit(f"Timed out waiting for {url}: {reason}")
 
-          wait_for("https://pypi.org/pypi/did-it-search/0.6.0/json",
+          wait_for(f"https://pypi.org/pypi/did-it-search/{version}/json",
                    "urls", "digests", "application/json")
           wait_for("https://pypi.org/simple/did-it-search/",
                    "files", "hashes", "application/vnd.pypi.simple.v1+json")
