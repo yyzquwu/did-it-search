@@ -22,7 +22,7 @@ The only call to `legacy_export` lives in `generated/client.ts`. A normal direct
 uvx did-it-search explain load_settings . --glob '*.py'
 ```
 
-Replace `load_settings` with a case-sensitive literal. The glob is relative to the directory you pass. For a persistent installation, use Python 3.11+ and `python -m pip install did-it-search==0.5.0`. The installed `explain` command needs ripgrep on PATH. Git adds ignore-rule attribution when available.
+Replace `load_settings` with a case-sensitive literal. The glob is relative to the directory you pass. For a persistent install, use Python 3.11+ and `python -m pip install did-it-search==0.6.0`. The installed `explain` command needs ripgrep on PATH. Git adds ignore-rule attribution when available.
 
 From this checkout, try the same literal with and without a file filter.
 
@@ -53,20 +53,21 @@ Add `--json` for automation. `files_searched` is `null` if the count is unknown.
 
 ## Use it from an agent
 
-Before removing a function, ask `diagnose_search` what a literal search actually checked. Install from this checkout with Python 3.11+ and put ripgrep on PATH.
+Try `diagnose_search` in an empty directory with ripgrep on PATH.
 
 ```sh
-python -m pip install .
-did-it-search-agent --describe
-echo '{"pattern":"createGrepTool","path":"src/diditsearch","glob":"*.rs"}' | did-it-search-agent --root . --call diagnose_search
+echo 'load_settings()' > app.py
+uvx --from did-it-search==0.6.0 did-it-search-agent --describe
+echo '{"pattern":"load_settings","glob":"*.rs"}' | uvx --from did-it-search==0.6.0 did-it-search-agent --root . --call diagnose_search
+echo '{"pattern":"load_settings"}' | uvx --from did-it-search==0.6.0 did-it-search-agent --root . --call diagnose_search
 ```
 
-This returns `no_files` and a `review_glob` suggestion. After reviewing the scope, repeat the call without `glob`. The result includes `src/diditsearch/pi_adapter.mjs` in `matching_paths`. No suggested search runs automatically.
+The Rust glob selects nothing (`status: no_files`, `next_step.action: review_glob`). The second call drops the glob and finds the caller (`status: matched`, `matching_files: 1`, `matching_paths: ["app.py"]`). No suggested search runs automatically.
 
-For a local [MCP](https://modelcontextprotocol.io/specification/2025-11-25/server/tools) client, install `python -m pip install ".[mcp]"` from this checkout. Set the executable and workspace paths in the client's stdio configuration.
+For a local [MCP](https://modelcontextprotocol.io/specification/2025-11-25/server/tools) client, use the `mcp` extra and set the workspace root in the stdio configuration.
 
 ```json
-{"mcpServers":{"search":{"command":"did-it-search-agent","args":["--root","/absolute/path/to/repo","--mcp"]}}}
+{"mcpServers":{"search":{"command":"uvx","args":["--from","did-it-search[mcp]==0.6.0","did-it-search-agent","--root","/absolute/path/to/repo","--mcp"]}}}
 ```
 
 - The host sets the root. Calls take a case-sensitive literal, an optional relative path, an optional glob and a timeout of up to 30 seconds. File globs use the workspace root. Directory globs use the requested directory. Use a trusted, stable workspace. Rules above it and global excludes are outside this search. Symbolic links, Windows junctions and Git metadata are excluded.
@@ -138,7 +139,7 @@ Pi's grep tool once missed `repo/migrations/main/a.js` when asked to search unde
 With Git, ripgrep, `uvx` and Node.js 22.19+ (tested with Node 24), run the pinned replay of [the merged fix](https://github.com/earendil-works/pi/pull/11895).
 
 ```sh
-uvx --from git+https://github.com/yyzquwu/did-it-search.git@v0.5.0 did-it-search replay pi
+uvx --from git+https://github.com/yyzquwu/did-it-search.git@v0.6.0 did-it-search replay pi
 ```
 
 | Pi revision | Target in `migrations/main` | Only the deeper decoy contains `hello` |
@@ -146,7 +147,7 @@ uvx --from git+https://github.com/yyzquwu/did-it-search.git@v0.5.0 did-it-search
 | Before · `1f7c685` | `No matches found` | `No matches found` |
 | After · `6bf2ab9` | `migrations/main/a.js:1: console.log("hello");` | `No matches found` |
 
-The replay needs network access to GitHub and npm. It verifies the commit IDs and downloaded package hashes, then runs upstream code in a temporary directory without a model or API key. Exit `0` reproduces the transition, `1` indicates different behavior and `2` means the replay couldn't run. See the [recorded replay](study/pi-11895.json) for the native responses. My v0.1 reference also missed the target. It now evaluates folder globs relative to the requested directory.
+The replay needs network access to GitHub and npm. It verifies the commit IDs and downloaded package hashes, then runs upstream code in a temporary directory without a model or API key. Exit `0` reproduces the transition, `1` indicates different behavior and `2` means the replay couldn't run. See the [recorded replay](https://github.com/yyzquwu/did-it-search/blob/v0.6.0/study/pi-11895.json) for the native responses. My v0.1 reference also missed the target. It now evaluates folder globs relative to the requested directory.
 
 To grade your local `@earendil-works/pi-coding-agent` installation, run this from the project that depends on it. Remove both `--case` options to check all eight fixtures.
 
@@ -161,7 +162,7 @@ In this [example pull request](https://github.com/yyzquwu/did-it-search/pull/1),
 **First PR — review the baseline.** In the project with Pi installed, set up Python 3.11+, Git, ripgrep and Node.js 22.19+. Record the installed version, fixture fingerprint and accepted results.
 
 ```sh
-python -m pip install "git+https://github.com/yyzquwu/did-it-search.git@v0.5.0"
+python -m pip install "git+https://github.com/yyzquwu/did-it-search.git@v0.6.0"
 did-it-search baseline --tool pi
 did-it-search compare --tool pi
 ```
@@ -176,7 +177,7 @@ Review and merge `.did-it-search.json` into the target branch. The Action reads 
     fetch-depth: 0
     persist-credentials: false
 - run: npm ci
-- uses: yyzquwu/did-it-search@v0.5.0
+- uses: yyzquwu/did-it-search@v0.6.0
 ```
 
 For a package in `web/`, set `project-dir: web` and `baseline: web/.did-it-search.json` on the Action. Events other than `pull_request`, including `merge_group`, use the checked-out baseline.
@@ -187,6 +188,6 @@ New regressions or changed failures exit `1`. Known failures and improvements pa
 
 The reference adapter targets small, stable fixtures. It includes dotfiles, skips Git metadata and links, and applies in-tree ignore rules even to named files. It reads up to 1 MiB plus one byte per eligible file. UTF-16 input containing NUL bytes counts as binary in this reference, while native ripgrep can decode a UTF-16 BOM.
 
-In a [three-project pilot](study/README.md), all three agents investigated ambiguous initial results and answered correctly. The study includes the prompts, search outputs, follow-ups and final answers.
+In a [three-project pilot](https://github.com/yyzquwu/did-it-search/blob/v0.6.0/study/README.md), all three agents investigated ambiguous initial results and answered correctly. The study includes the prompts, search outputs, follow-ups and final answers.
 
-Run `python -m unittest discover -s tests` from an installed checkout.
+Contributors can install from a checkout with `python -m pip install .` and run `python -m unittest discover -s tests`.
