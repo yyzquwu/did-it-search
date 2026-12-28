@@ -558,7 +558,7 @@ def explain(pattern, path=".", glob=None, *, timeout=5.0) -> ExplainReport:
     return _explain(pattern, path, glob, timeout=timeout, executable=_rg_path())
 
 
-def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matches=None):
+def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matches=None, ignore_case=False):
     started = time.monotonic()
     matched = False
     searched = ignored = hidden = binary = 0
@@ -629,7 +629,8 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
             eligible = scope.copy()
 
         multiline = ("--multiline",) if "\n" in pattern else ()
-        literal = ("--fixed-strings", "--case-sensitive", *multiline, "-e", pattern)
+        case_flag = "--ignore-case" if ignore_case else "--case-sensitive"
+        literal = ("--fixed-strings", case_flag, *multiline, "-e", pattern)
         limit = _ARG_LIMIT - _arg_size((*rg.command, *_SCAN, "--files-with-matches", *literal, "--")) - 128
 
         filter_reason = None
