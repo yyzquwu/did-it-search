@@ -66,6 +66,10 @@ class _Incomplete(Exception):
     pass
 
 
+class _FilterLimit(_Incomplete):
+    pass
+
+
 class _IgnoreParseError(_Incomplete):
     pass
 
@@ -122,7 +126,7 @@ class _Ripgrep:
                         continue
                     glob = next(it)
                     if not glob.isprintable() or glob.rstrip() != glob:
-                        raise _Incomplete("Cannot encode directory filters as single-line globs.")
+                        raise _FilterLimit("Cannot encode directory filters as single-line globs.")
                     out.write(f"--glob={glob}\n")
             return self.run(cwd, *flags, config=config)
 
@@ -409,7 +413,7 @@ def _restricted(rg, root, target, eligible, *flags):
                     rule = "!/" + "/".join(map(_literal_glob, path.relative_to(root).parts)) + "/"
                     size += _arg_size(("--glob", rule)) + 2
                     if size > _GLOB_LIMIT:
-                        raise _Incomplete("Too many directory filters.")
+                        raise _FilterLimit("Too many directory filters.")
                     opts.extend(("--glob", rule))
     return eligible & _files(rg, root, *flags, *opts)
 
@@ -602,7 +606,6 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                           if (p / ".ignore").is_file() or (p / ".rgignore").is_file()), None)
         incomplete = False
         pending = set()
-        eligible = scope
         if workspace is not None:
             eligible, incomplete = _workspace_paths(
                 rg, root, outer, target, explicit, glob if directory else None, matches=matches
@@ -619,29 +622,44 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
             allowed = _files(rg, root, "--no-require-git", "--hidden",
                              *_prune(target.relative_to(root).parts))
             eligible = scope & allowed
-        # Repository boundaries reset Git rules. Ripgrep's .ignore and .rgignore
-        # can still exclude the entire repository from a parent directory.
-        if eligible and outer is not None:
-            eligible = _restricted(rg, outer, target, eligible, "--hidden", "--no-ignore-vcs")
+        else:
+            # Outer verification narrows eligible in place. Keep scope for skip accounting.
+            eligible = scope.copy()
+
         multiline = ("--multiline",) if "\n" in pattern else ()
         literal = ("--fixed-strings", "--case-sensitive", *multiline, "-e", pattern)
         limit = _ARG_LIMIT - _arg_size((*rg.command, *_SCAN, "--files-with-matches", *literal, "--")) - 128
 
+        def verified_batches(files):
+            nonlocal incomplete
+            # A Git boundary resets Git rules, but outer ripgrep rules still apply.
+            if files and outer is not None:
+                flags = ("--hidden", "--no-ignore-vcs")
+                try:
+                    files.intersection_update(_restricted(rg, outer, target, files, *flags))
+                except _FilterLimit:
+                    # Walk from the outer root, never name a candidate directly to rg.
+                    # Search each verified file before another probe can exhaust the budget.
+                    incomplete = True
+                    for path in sorted(files):
+                        if _restricted(rg, outer, path, {path}, *flags):
+                            yield from _batches([path], base, limit)
+                    return
+            yield from _batches(files, base, limit)
+
         def batches():
             nonlocal incomplete
             # A positive glob already selects matching dotfiles in visible folders.
-            yield from _batches(eligible, base, limit)
+            yield from verified_batches(eligible)
             if pending:
                 recovered, partial = _workspace_paths(
                     rg, root, outer, target, False, glob, pending, matches=matches
                 )
                 incomplete |= partial
                 recovered &= pending
-                if recovered and outer is not None:
-                    recovered = _restricted(rg, outer, target, recovered, "--hidden", "--no-ignore-vcs")
+                yield from verified_batches(recovered)
                 scope.update(recovered)
                 eligible.update(recovered)
-                yield from _batches(recovered, base, limit)
 
         for batch in batches():
             code, out, err = rg.run(base, *_SCAN, "--text", "--files-without-match", "-e", r"\x00", "--", *batch)

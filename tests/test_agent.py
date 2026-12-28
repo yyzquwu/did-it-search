@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from diditsearch.agent import diagnose_search
-from diditsearch.explain import _explain, _Ripgrep
+from diditsearch.explain import _explain, _Ripgrep, explain
 
 
 class AgentTests(unittest.TestCase):
@@ -442,6 +442,38 @@ class AgentTests(unittest.TestCase):
             (self.root / f"src/cache-generated-directory-with-a-long-name-\n{i}").mkdir()
         with patch("diditsearch.explain._ARG_LIMIT", 1200):
             self.check("partial", None, "narrow_scope", "src", "*", complete=False)
+
+    def check_outer_filter_fallback(self, suffix):
+        self.put(".ignore", "/inner/decoy.py\n")
+        self.put("inner/.git/HEAD", "ref: refs/heads/main")
+        self.put("inner/.gitignore", "cache-*/\n")
+        self.put("inner/decoy.py", "needle excluded")
+        self.put("inner/cache-ignored/hidden.py", "needle excluded")
+        self.put("inner/main.py")
+        for i in range(30):
+            (self.root / "inner" / f"cache-generated-directory-with-a-long-name-{i}{suffix}").mkdir()
+
+        # Scale down the argv and spill budgets while keeping individual probes small.
+        with patch("diditsearch.explain._ARG_LIMIT", 1200):
+            for pattern, status, action, hits in [
+                ("needle", "matched", "report_match", ["inner/main.py"]),
+                ("excluded", "partial", "narrow_scope", []),
+            ]:
+                with self.subTest(pattern=pattern):
+                    report = explain(pattern, self.root / "inner")
+                    self.assertEqual(report["status"], status, report)
+                    self.assertFalse(report["coverage_complete"])
+                    result = self.check(status, None, action, "inner", pattern=pattern, complete=False)
+                    self.assertEqual(result["matching_paths"], hits)
+                    self.assertEqual(result["matching_files"], len(hits))
+
+    @patch("diditsearch.explain._GLOB_LIMIT", 1500)
+    def test_outer_filters_exceed_spill_budget(self):
+        self.check_outer_filter_fallback("")
+
+    @unittest.skipIf(os.name == "nt", "Windows disallows tabs in filenames")
+    def test_outer_filters_cannot_encode_tabs(self):
+        self.check_outer_filter_fallback("\t")
 
     def test_nested_replay_only_budgets_matching_hidden_names(self):
         self.put(".ignore", "!pkg/src/.allowed/\n")
