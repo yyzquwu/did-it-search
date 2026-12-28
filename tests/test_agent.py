@@ -12,6 +12,88 @@ from diditsearch.agent import diagnose_search
 from diditsearch.explain import _explain, _prune, _Ripgrep, explain
 
 
+class SharedExcludeTests(unittest.TestCase):
+    def setUp(self):
+        base = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.workspace = base / "workspace"
+        self.tree = self.workspace / "tree"
+        self.tree.mkdir(parents=True)
+        admin = base / "private-admin"
+        self.exclude = admin / "info/exclude"
+        self.exclude.parent.mkdir(parents=True)
+        (admin / "HEAD").touch()
+        (self.tree / ".git").write_text("gitdir: ../../private-admin\n")
+        (self.tree / "hit.txt").write_text("needle")
+        self.global_file = base / "git/ignore"
+        self.global_file.parent.mkdir()
+        self.enterContext(patch.dict(os.environ, HOME=str(base), USERPROFILE=str(base), XDG_CONFIG_HOME=str(base)))
+
+    def test_malformed_shared_rule(self):
+        self.exclude.write_text("[z-a]\n")
+        result = diagnose_search(self.tree, "needle")
+        self.assertEqual(result["next_step"], {"action": "review_ignore_rules", "requires_approval": True})
+        self.assertFalse(result["coverage_complete"])
+        self.assertNotIn("private-admin", json.dumps(result))
+        self.assertNotIn("[z-a]", json.dumps(result))
+        self.assertEqual(explain("needle", self.tree)["status"], "partial")
+
+    def test_outer_walk_cannot_restore_shared_exclusion(self):
+        self.exclude.write_text("hit.txt\n")
+        (self.workspace / ".ignore").write_text("other\n")
+        for path, glob in (("tree", None), ("tree", "*.txt"), ("tree/hit.txt", None)):
+            result = diagnose_search(self.workspace, "needle", path, glob)
+            self.assertEqual(result["files_searched"], 0)
+            self.assertEqual(result["skipped_paths"], [dict(path="tree/hit.txt", kind="ignored", is_dir=False)])
+            self.assertEqual(explain("needle", self.workspace / path, glob)["files_searched"], 0)
+
+    def test_negated_dotfile_stays_hidden_at_both_depths(self):
+        self.exclude.write_text("!/src/.env.example\n")
+        (self.tree / "src").mkdir()
+        (self.tree / "src/.env.example").write_text("hidden")
+        for path in (".", "src"):
+            for result in (diagnose_search(self.tree, "hidden", path), explain("hidden", self.tree / path)):
+                self.assertNotEqual(result["status"], "matched")
+                self.assertEqual(result["skipped_paths"][0]["kind"], "hidden")
+                self.assertTrue(result["skipped_paths"][0]["path"].endswith(".env.example"))
+
+    def test_shared_rules_beat_global_rules(self):
+        for shared, other, count in (("hit.txt", "!hit.txt", 0), ("!hit.txt", "hit.txt", 1)):
+            with self.subTest(shared=shared):
+                self.exclude.write_text(shared + "\n")
+                self.global_file.write_text(other + "\n")
+                self.assertEqual(explain("needle", self.tree)["files_searched"], count)
+                self.assertEqual(diagnose_search(self.tree, "needle")["matching_files"], count)
+
+    def test_global_directory_pruning_and_local_negation(self):
+        self.exclude.write_text("!hit.txt\n")
+        self.global_file.write_text("src/\n")
+        (self.tree / "src").mkdir()
+        (self.tree / "src/hit.txt").write_text("nested")
+        self.assertEqual(explain("nested", self.tree)["status"], "partial")
+        self.assertEqual(diagnose_search(self.tree, "nested")["status"], "matched")
+
+    def test_parent_negation_survives(self):
+        self.exclude.write_text("other\n")
+        (self.workspace / ".ignore").write_text("!hit.txt\n")
+        (self.tree / ".gitignore").write_text("hit.txt\n")
+        self.assertEqual(explain("needle", self.tree)["status"], "matched")
+        self.assertEqual(diagnose_search(self.workspace, "needle", "tree")["matching_files"], 1)
+        (self.workspace / ".ignore").write_text("other\n")
+        result = diagnose_search(self.workspace, "needle", "tree")
+        self.assertEqual(result["matching_files"], 0)
+        self.assertTrue(result["coverage_complete"])
+
+    def test_comments_add_no_walks(self):
+        def search():
+            with patch.object(_Ripgrep, "run", autospec=True, side_effect=_Ripgrep.run) as run:
+                reports = explain("needle", self.tree), diagnose_search(self.tree, "needle")
+                return reports, [call.args[1:] for call in run.call_args_list]
+
+        baseline = search()
+        self.exclude.write_text("# comment\n\n# *.txt\n")
+        self.assertEqual(search(), baseline)
+
+
 class AgentTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve() / "workspace"
