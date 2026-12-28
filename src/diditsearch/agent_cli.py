@@ -18,7 +18,7 @@ _REVIEW_IGNORE_RULES = (
 _TOOLS = {
     "diagnose_search": (
         "Check what a literal search covered (case-sensitive by default). Paths are workspace-relative. "
-        "coverage_complete means every file was accounted for, not necessarily searched. "
+        "coverage_complete=true means exclusions were accounted for in scope, not that every file was searched. "
         f"{_MATCHING_FILES} "
         "skipped_paths_withheld flags sampled skipped paths rejected by the output filter, "
         "and its absence does not mean every skipped name is listed. "

@@ -47,7 +47,8 @@ class AgentCliTests(unittest.TestCase):
             self.assertIn("search a narrower path", description)
         self.assertIn("sampled skipped paths", tools[0]["description"])
         self.assertIn("output filter", tools[0]["description"])
-        self.assertIn("coverage_complete means every file was accounted for, not necessarily searched",
+        self.assertIn("coverage_complete=true means exclusions were accounted for in scope, "
+                      "not that every file was searched.",
                       tools[0]["description"])
         self.assertIn("matching_files", output["required"])
         self.assertEqual(output["properties"]["matching_files"]["type"], "integer")
@@ -68,7 +69,7 @@ class AgentCliTests(unittest.TestCase):
 
     def test_argument_hints(self):
         for args, hints in [
-            ({"glob": ["*.ts", "*.tsx"]}, ("one glob string", "*.{ts,tsx}")),
+            ({"glob": ["*.ts", "*.tsx"]}, ("one glob string", "combine extensions", "*.{ts,tsx}")),
             ({"unknown_key": "private"}, ("pattern, path, glob, ignore_case, timeout",)),
         ]:
             with self.subTest(args=args):
@@ -80,6 +81,11 @@ class AgentCliTests(unittest.TestCase):
                     self.assertIn(hint, error)
                 for value in ("legacy_export", "unknown_key", "private", "*.ts", "*.tsx"):
                     self.assertNotIn(value, error)
+
+    def test_non_list_glob_type_errors(self):
+        for value in (42, False, {"private": "*.ts"}):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, r"^Expected one glob string[.]$"):
+                diagnose_search(self.root, **ARGS, glob=value)
 
     @unittest.skipUnless(find_spec("mcp"), "Install the mcp extra to test stdio")
     def test_mcp(self):
