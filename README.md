@@ -22,7 +22,7 @@ The only call to `legacy_export` lives in `generated/client.ts`. A normal direct
 uvx did-it-search explain load_settings . --glob '*.py'
 ```
 
-Replace `load_settings` with a case-sensitive literal. The glob is relative to the directory you pass. For a persistent install after the 0.6.0 release, use Python 3.11+ and `python -m pip install did-it-search==0.6.0`. The installed `explain` command needs ripgrep on PATH. Git adds ignore-rule attribution when available.
+Replace `load_settings` with a case-sensitive literal. The glob is relative to the directory you pass. For a persistent install, use Python 3.11+ and `python -m pip install did-it-search==0.6.0`. The installed `explain` command needs ripgrep on PATH. Git adds ignore-rule attribution when available.
 
 From this checkout, try the same literal with and without a file filter.
 
@@ -53,7 +53,7 @@ Add `--json` for automation. `files_searched` is `null` if the count is unknown.
 
 ## Use it from an agent
 
-Before removing a function, ask `diagnose_search` what a literal search actually checked. After the 0.6.0 release, try this from the repository root with ripgrep on PATH.
+Before removing a function, ask `diagnose_search` what a literal search actually checked. Try this from the repository root with ripgrep on PATH.
 
 ```sh
 uvx --from did-it-search==0.6.0 did-it-search-agent --describe
@@ -188,4 +188,4 @@ The reference adapter targets small, stable fixtures. It includes dotfiles, skip
 
 In a [three-project pilot](study/README.md), all three agents investigated ambiguous initial results and answered correctly. The study includes the prompts, search outputs, follow-ups and final answers.
 
-Run `python -m unittest discover -s tests` from an installed checkout.
+Contributors can install from a checkout with `python -m pip install .` and run `python -m unittest discover -s tests`.
