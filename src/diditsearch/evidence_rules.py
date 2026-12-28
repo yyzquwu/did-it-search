@@ -6,7 +6,7 @@ import subprocess
 from functools import cache
 from itertools import islice
 from pathlib import Path
-from tempfile import TemporaryFile
+from tempfile import TemporaryDirectory, TemporaryFile
 
 _MAX_SAMPLES = 16
 _MAX_DEPTH = 48
@@ -153,11 +153,9 @@ def _probe(paths, root, remaining):
     return probes
 
 
-def _check_ignore(git, names, root, remaining):
+def _git_records(cmd, names, root, remaining):
     env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
-    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
-    cmd = [git, "--no-pager", "--git-dir=.git", "--work-tree=.", "-c", "core.ignoreCase=false",
-           "-c", "core.excludesFile=", "check-ignore", "--stdin", "-z", "-v", "--no-index"]
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_ATTR_NOSYSTEM="1")
     # File-backed streams keep Windows pipe I/O from blocking past the deadline.
     with TemporaryFile() as stdin, TemporaryFile() as stdout, TemporaryFile() as stderr:
         stdin.write(b"\0".join(names) + b"\0")
@@ -169,6 +167,52 @@ def _check_ignore(git, names, root, remaining):
             return b""
         stdout.seek(0)
         return stdout.read(_MAX_OUTPUT + 1)
+
+
+def encoding_issue(paths, root, rg):
+    """Ask Git about worktree attributes only, even in an uninitialized workspace."""
+    unknown = "Could not verify working-tree-encoding."
+    seen = set()
+    declared = False
+    for path in paths:
+        directory = path.parent
+        while directory not in seen:
+            rg.remaining()
+            seen.add(directory)
+            attrs = directory / ".gitattributes"
+            data = _read_small(attrs, _stat(attrs))
+            if data is None:
+                return unknown
+            declared |= b"working-tree-encoding" in data
+            if directory == root:
+                break
+            directory = directory.parent
+    if not declared:
+        return ""
+    git = _git_path()
+    if not git or not rg.runs:
+        return unknown
+    rg.runs -= 1
+    # Eligible paths already share this root. Avoid walking every ancestor again.
+    depth = len(root.parts)
+    names = [os.fsencode("/".join(p.parts[depth:])) for p in paths]
+    # Keep the caller's index, config and info/attributes outside the probe.
+    with TemporaryDirectory() as tmp:
+        (Path(tmp) / "objects").mkdir()
+        (Path(tmp) / "refs").mkdir()
+        (Path(tmp) / "HEAD").write_bytes(b"ref: refs/heads/main\n")
+        cmd = [git, "--no-pager", f"--git-dir={tmp}", "--work-tree=.", "-c", "core.attributesFile=",
+               "check-attr", "-z", "--stdin", "working-tree-encoding"]
+        out = _git_records(cmd, names, root, rg.remaining)
+    if len(out) > _MAX_OUTPUT or not out.endswith(b"\0"):
+        return unknown
+    fields = out[:-1].split(b"\0")
+    if len(fields) != 3 * len(names) or fields[::3] != names:
+        return unknown
+    for value in fields[2::3]:
+        if value not in (b"unspecified", b"unset") and value.lower() not in (b"utf-8", b"utf8"):
+            return "Ripgrep's default decoding may differ from working-tree-encoding."
+    return ""
 
 
 def git_rules(paths, root, remaining):
@@ -190,7 +234,9 @@ def git_rules(paths, root, remaining):
         probes = _probe(paths, root, remaining)
         if not probes or _global_rules_possible(root, remaining):
             return {}
-        output = _check_ignore(git, probes, root, remaining)
+        cmd = [git, "--no-pager", "--git-dir=.git", "--work-tree=.", "-c", "core.ignoreCase=false",
+               "-c", "core.excludesFile=", "check-ignore", "--stdin", "-z", "-v", "--no-index"]
+        output = _git_records(cmd, probes, root, remaining)
     except (OSError, subprocess.TimeoutExpired):
         return {}
     if len(output) > _MAX_OUTPUT:

@@ -1,5 +1,6 @@
 """Bounded, local ripgrep diagnostics for a case-sensitive literal search."""
 
+import codecs
 import math
 import os
 import re
@@ -53,6 +54,7 @@ class ExplainReport(TypedDict):
 class _Matches:
     def __init__(self):
         self.ignore_parse_error = False
+        self.encoding_issue = False
         self.count = 0
         self.paths = []
 
@@ -541,6 +543,32 @@ def _attribute(rg, root, base, examples):
             paths[path]["rule"] = rule
 
 
+def _check_encoding(rg, root, eligible, text_paths):
+    from .evidence_rules import encoding_issue
+
+    try:
+        issue = encoding_issue(eligible, root, rg)
+        if issue:
+            return issue
+        decoder = codecs.getincrementaldecoder("utf-8")()
+        for path in text_paths:
+            rg.remaining()
+            with open(path, "rb", buffering=0) as stream:
+                chunk = stream.read(65536)
+                if chunk.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+                    continue  # ripgrep auto-decodes these.
+                while chunk:
+                    decoder.decode(chunk)
+                    rg.remaining()
+                    chunk = stream.read(65536)
+                decoder.decode(b"", final=True)
+    except UnicodeDecodeError:
+        return "Some searched text is invalid UTF-8."
+    except (OSError, subprocess.TimeoutExpired):
+        return "Could not verify the text encoding."
+    return ""
+
+
 def _result(status, detail, files_searched=None, *, skipped_paths=(), coverage_complete=False) -> ExplainReport:
     return {"status": status, "detail": detail, "files_searched": files_searched,
             "skipped_paths": list(skipped_paths), "coverage_complete": coverage_complete}
@@ -563,7 +591,8 @@ def explain(pattern, path=".", glob=None, *, timeout=5.0) -> ExplainReport:
 
     files_searched counts eligible text files searched, including empty files. NUL
     bytes after ripgrep's default decoding indicate binary data. Ignored or binary
-    inputs in the selected scope make a miss partial. Default hidden filtering
+    inputs in the selected scope make a miss partial. Uncertain decoding also
+    makes a miss partial and marks coverage incomplete. Default hidden filtering
     retains its original search status. A confirmed text match takes precedence
     over exclusions and interruptions. The count is unknown if the eligible search
     is interrupted.
@@ -664,6 +693,7 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
 
         filter_reason = None
         used_fallback = False
+        text_names = []
 
         def record_binary(batch, text):
             nonlocal binary, binaries, examples
@@ -695,6 +725,8 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                 if matches is not None and hits:
                     matches.add(base, hits)
                 searched += len(paths)
+                if not matched and not pattern.isascii():
+                    text_names.extend(paths)
                 incomplete |= not clean
             if grouped:
                 record_binary(batch, text)
@@ -777,6 +809,10 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         if filter_reason:
             raise _Incomplete(filter_reason)
         count = searched
+        text_paths = (os.path.join(base, name) for name in text_names)
+        encoding = "" if matched else _check_encoding(rg, workspace or root, eligible, text_paths)
+        if encoding and matches is not None:
+            matches.encoding_issue = True
         # Count excluded names after searching so a large ignored tree cannot hide a verified hit.
         selected = scope | _selected(rg, target, directory, glob) if directory else scope
         skipped = dict.fromkeys(selected - eligible, "ignored")
@@ -836,6 +872,8 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
     detail = "Found no literal match in the searched text files." if searched else "No eligible text files were searched."
     if matched:
         detail = "Found a literal match."
-    status = "matched" if matched else "partial" if ignored or binary else "no_match"
+    if encoding:
+        extra_detail += f" {encoding} Check the encoding and retry with a UTF-8 copy."
+    status = "matched" if matched else "partial" if ignored or binary or encoding else "no_match"
     return _result(status, detail + _skip_note(ignored, hidden, binary) + extra_detail, searched,
                    skipped_paths=examples, coverage_complete=not extra_detail)

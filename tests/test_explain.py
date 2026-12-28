@@ -8,6 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from diditsearch.agent import diagnose_search
 from diditsearch.explain import _rg_path, explain
 
 
@@ -38,6 +39,58 @@ class ExplainTests(unittest.TestCase):
     @staticmethod
     def skip(path, kind, is_dir=False, rule=None):
         return dict(path=path, kind=kind, is_dir=is_dir, rule=rule)
+
+    def check_encoding(self, pattern, status, count=1):
+        report = self.report(status, count, pattern, "a.txt")
+        if status == "partial":
+            self.assertIn("encoding", report["detail"])
+            self.assertFalse(report["coverage_complete"])
+        for fold in (False, True):
+            result = diagnose_search(self.root, pattern.upper() if fold else pattern, "a.txt", ignore_case=fold)
+            self.assertEqual((result["status"], result["files_searched"]), (status, count))
+            self.assertEqual(result["coverage_complete"], status != "partial")
+            if status == "partial":
+                self.assertEqual(result["next_step"], {"action": "review_encoding", "requires_approval": True})
+
+    def test_legacy_encodings(self):
+        for codec, word in [("ISO-8859-1", "café"), ("Windows-1252", "€"),
+                            ("Shift_JIS", "日本"), ("GBK", "中文")]:
+            with self.subTest(codec=codec):
+                self.put("a.txt", ("Test " + word).encode(codec))
+                attrs = self.put(".gitattributes", f"a.txt text working-tree-encoding={codec}\n".encode())
+                self.check_encoding(word, "partial")
+                self.check_encoding("absent", "partial")
+                self.check_encoding("Test", "matched")
+                attrs.unlink()
+                self.check_encoding(word, "partial")
+                self.check_encoding("absent", "no_match")
+                self.check_encoding("Test", "matched")
+
+    @unittest.skipUnless(shutil.which("git"), "Git is unavailable")
+    def test_encoding_applies_only_to_selected_paths(self):
+        self.put(".gitattributes", b"*.txt working-tree-encoding=GBK\na.txt working-tree-encoding=UTF-8\n")
+        self.put("b.txt", b"ascii")
+        self.put("a.txt", b"x" * 65535 + "é".encode())
+        self.check_encoding("ñ", "no_match")
+        self.assertTrue(self.report("no_match", 1, "ñ", glob="a.txt")["coverage_complete"])
+        self.assertFalse(self.report("partial", 2, "ñ", glob="*.txt")["coverage_complete"])
+        self.put("a.txt", b"x" * 65536 + b"\xc3")
+        self.check_encoding("ñ", "partial")
+
+    def test_utf16_encodings(self):
+        for codec, bom in [("UTF-16LE", b"\xff\xfe"), ("UTF-16BE", b"\xfe\xff")]:
+            with self.subTest(codec=codec):
+                self.put(".gitattributes", f"*.txt working-tree-encoding={codec}\n".encode())
+                self.put("a.txt", "Test café".encode(codec))
+                self.check_encoding("Test", "partial", 0)
+                self.check_encoding("café", "partial", 0)
+                self.put("a.txt", "中文".encode(codec))  # Neither code unit contains NUL.
+                self.check_encoding("中文", "partial")
+                self.put("a.txt", bom + "Test café".encode(codec))
+                self.check_encoding("Test", "matched")
+                self.check_encoding("café", "matched")
+                (self.root / ".gitattributes").unlink()
+                self.check_encoding("absént", "no_match")
 
     def test_literal_case_and_exact_count(self):
         self.put("plain.txt", b"-needle[.]\nsecond\n")

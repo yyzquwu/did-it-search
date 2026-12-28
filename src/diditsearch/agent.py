@@ -34,7 +34,7 @@ def _scope(root, path):
         raise ValueError("Expected a local workspace directory and an unlinked path inside it.") from None
 
 
-def _next(report, path, glob, skipped, ignore_parse_error):
+def _next(report, path, glob, skipped, matches):
     status = report["status"]
     if status == "matched":
         return {"action": "report_match"}
@@ -44,8 +44,10 @@ def _next(report, path, glob, skipped, ignore_parse_error):
         action = {"Invalid ripgrep glob.": "check_glob",
                   "ripgrep (rg) must be available on PATH.": "check_ripgrep"}
         return {"action": action.get(report["detail"], "check_search")}
-    if ignore_parse_error:
+    if matches.ignore_parse_error:
         return {"action": "review_ignore_rules", "requires_approval": True}
+    if matches.encoding_issue:
+        return {"action": "review_encoding", "requires_approval": True}
     if not report["coverage_complete"]:
         return {"action": "narrow_scope"}
     if status == "no_files" and glob is not None and all(p["kind"] == "excluded" for p in report["skipped_paths"]):
@@ -95,7 +97,7 @@ def diagnose_search(root, pattern, path=".", glob=None, *, timeout=5.0, ignore_c
         "schema_version": 1, "status": report["status"], "coverage_complete": report["coverage_complete"],
         "files_searched": report["files_searched"], "skipped_paths": skipped,
         "matching_files": matches.count, "matching_paths": [p for p in hits if len(p) <= 1024 and _relative(p)],
-        "next_step": _next(report, rel.as_posix(), glob, skipped, matches.ignore_parse_error),
+        "next_step": _next(report, rel.as_posix(), glob, skipped, matches),
     }
     if len(skipped) < len(report["skipped_paths"]):
         result["skipped_paths_withheld"] = True
