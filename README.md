@@ -79,7 +79,7 @@ For a local [MCP](https://modelcontextprotocol.io/specification/2025-11-25/serve
 
 In this checkout (unreleased), agent calls also accept `ignore_case` (boolean, default `false`). For example, `{"pattern":"cache_ttl","ignore_case":true}` also matches `Cache_Ttl` and `CACHE_TTL`. This applies only to literal text. The pinned PyPI version above requires case-sensitive searches.
 
-Also unreleased, a miss returns `partial` with incomplete coverage if a selected file has an applicable non-UTF-8 `working-tree-encoding` in the worktree's `.gitattributes`, or the declaration cannot be verified. Non-ASCII misses also check searched text for invalid UTF-8, allowing BOM-marked UTF-16. ASCII searches assume undeclared text uses an ASCII-compatible encoding. Legacy bytes that form valid UTF-8 can go undetected. For `review_encoding`, ask before checking the encoding and retrying on a UTF-8 copy.
+Also unreleased, a miss returns `partial` with incomplete coverage when a worktree `working-tree-encoding` declaration makes decoding uncertain. Ordinary ASCII misses remain reliable for common ASCII-compatible encodings. Exceptions include backslash and tilde in Shift_JIS. Ripgrep decodes BOM-marked UTF-16. NUL bytes in other wide text trigger the usual binary exclusion. Non-ASCII misses also check searched text for invalid UTF-8. ASCII searches assume undeclared text uses an ASCII-compatible encoding. Legacy bytes that form valid UTF-8 can go undetected. For `review_encoding`, ask before checking the encoding and retrying on a UTF-8 copy.
 
 ## Test a search tool
 

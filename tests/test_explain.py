@@ -59,7 +59,7 @@ class ExplainTests(unittest.TestCase):
                 self.put("a.txt", ("Test " + word).encode(codec))
                 attrs = self.put(".gitattributes", f"a.txt text working-tree-encoding={codec}\n".encode())
                 self.check_encoding(word, "partial")
-                self.check_encoding("absent", "partial")
+                self.check_encoding("absent", "no_match" if shutil.which("git") else "partial")
                 self.check_encoding("Test", "matched")
                 attrs.unlink()
                 self.check_encoding(word, "partial")
@@ -77,12 +77,59 @@ class ExplainTests(unittest.TestCase):
         self.put("a.txt", b"x" * 65536 + b"\xc3")
         self.check_encoding("ñ", "partial")
 
+    @unittest.skipUnless(shutil.which("git"), "Git is unavailable")
+    def test_ascii_encoding_exceptions(self):
+        self.put("a.txt", b"test")
+        for codec in ("ISO-8859-15", "cp1251", "GB18030", "Big5", "EUC-JP", "EUC-KR", "EUC-CN", "EUC-TW"):
+            with self.subTest(codec=codec):
+                self.put(".gitattributes", f"a.txt working-tree-encoding={codec}\n".encode())
+                self.check_encoding("findRecord", "no_match")
+        for codec in ("UTF-7", "ISO-2022-JP", "HZ", "CP037", "unknown", "ISO-8859-99", "cp1252!"):
+            with self.subTest(codec=codec):
+                self.put(".gitattributes", f"a.txt working-tree-encoding={codec}\n".encode())
+                self.check_encoding("absent", "partial")
+        self.put(".gitattributes", b"a.txt working-tree-encoding=SJIS\n")
+        self.check_encoding("a\\b", "partial")
+        self.check_encoding("~", "partial")
+        self.check_encoding("absent", "no_match")
+
+    @unittest.skipUnless(shutil.which("git"), "Git is unavailable")
+    def test_ascii_case_folding_can_match_non_ascii_text(self):
+        self.put(".gitattributes", b"a.txt working-tree-encoding=GB18030\n")
+        self.put("a.txt", "Key ſet".encode("gb18030"))
+        for pattern in ("key", "set"):
+            self.check("no_match", 1, pattern, "a.txt")
+            result = diagnose_search(self.root, pattern, "a.txt", ignore_case=True)
+            self.assertEqual(result["next_step"]["action"], "review_encoding")
+        self.put(".gitattributes", b"a.txt working-tree-encoding=UTF-16LE\n")
+        self.put("a.txt", "Kſ".encode("utf-16le"))
+        result = diagnose_search(self.root, "ks", "a.txt", ignore_case=True)
+        self.assertEqual(result["next_step"]["action"], "review_encoding")
+        self.check_encoding("absent", "no_match")
+
+    @unittest.skipUnless(shutil.which("git"), "Git is unavailable")
+    def test_wide_ascii_binary_classification(self):
+        for codec in ("UTF-16LE", "UTF-16BE", "UTF-32LE", "UTF-32BE"):
+            for bom in (False, True):
+                with self.subTest(codec=codec, bom=bom):
+                    label = codec + ("-BOM" if bom else "")
+                    self.put(".gitattributes", f"*.txt working-tree-encoding={label}\n".encode())
+                    self.put("a.txt", (("\ufeff" if bom else "") + "Test").encode(codec))
+                    if bom and codec.startswith("UTF-16"):
+                        self.check_encoding("absent", "no_match")
+                    else:
+                        report = self.report("partial", 0, "Test", "a.txt")
+                        self.assertTrue(report["coverage_complete"])
+                        self.assertIn("1 binary", report["detail"])
+                        result = diagnose_search(self.root, "test", "a.txt", ignore_case=True)
+                        self.assertEqual(result["next_step"]["action"], "review_exclusions")
+
     def test_utf16_encodings(self):
         for codec, bom in [("UTF-16LE", b"\xff\xfe"), ("UTF-16BE", b"\xfe\xff")]:
             with self.subTest(codec=codec):
                 self.put(".gitattributes", f"*.txt working-tree-encoding={codec}\n".encode())
                 self.put("a.txt", "Test café".encode(codec))
-                self.check_encoding("Test", "partial", 0)
+                self.check("partial", 0, "Test", "a.txt")
                 self.check_encoding("café", "partial", 0)
                 self.put("a.txt", "中文".encode(codec))  # Neither code unit contains NUL.
                 self.check_encoding("中文", "partial")

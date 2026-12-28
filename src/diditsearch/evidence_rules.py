@@ -1,6 +1,8 @@
 """Optional provenance for already-observed search exclusions."""
 
+import codecs
 import os
+import re
 import stat
 import subprocess
 from functools import cache
@@ -169,7 +171,38 @@ def _git_records(cmd, names, root, remaining):
         return stdout.read(_MAX_OUTPUT + 1)
 
 
-def encoding_issue(paths, root, rg):
+def _ascii_miss_safe(value, pattern, ignore_case):
+    if not pattern.isascii():
+        return False
+    label = value.lower().replace(b"_", b"-")
+    # Unicode simple folding adds long s and Kelvin sign to ASCII s and k.
+    folds = ignore_case and any(c in "sSkK" for c in pattern)
+    if re.fullmatch(rb"utf-?(16|32)(-?[lb]e)?(-bom)?", label):
+        # rg decodes UTF-16 BOMs. Otherwise ASCII code units contain NUL
+        # and trigger the binary exclusion. Only an all-s/k pattern can
+        # fold entirely to NUL-free UTF-16 code units.
+        if b"32" in label or label.endswith(b"-bom"):
+            return True
+        return not folds or bool(pattern.lower().strip("sk"))
+    if label in (b"euc-tw", b"windows-31j"):
+        return True
+    if not re.fullmatch(rb"[a-z0-9]+(-[a-z0-9]+)*", label):
+        return False
+    try:
+        name = codecs.lookup(label.decode("ascii")).name
+    except LookupError:
+        return False
+    # Round-tripping ASCII alone would also admit stateful codecs like ISO-2022.
+    if name in ("shift_jis", "shift_jis_2004", "shift_jisx0213"):
+        return "\\" not in pattern and "~" not in pattern
+    if name == "gb18030":
+        return not folds
+    return (name in {"ascii", "gbk", "gb2312", "big5", "big5hkscs", "cp932", "cp949", "cp950",
+                     "euc_jp", "euc_kr", "euc_jis_2004", "euc_jisx0213", "koi8-r", "koi8-u"}
+            or name.startswith(("iso8859-", "cp125")))
+
+
+def encoding_issue(paths, root, rg, pattern, ignore_case):
     """Ask Git about worktree attributes only, even in an uninitialized workspace."""
     unknown = "Could not verify working-tree-encoding."
     seen = set()
@@ -209,8 +242,10 @@ def encoding_issue(paths, root, rg):
     fields = out[:-1].split(b"\0")
     if len(fields) != 3 * len(names) or fields[::3] != names:
         return unknown
-    for value in fields[2::3]:
-        if value not in (b"unspecified", b"unset") and value.lower() not in (b"utf-8", b"utf8"):
+    for value in set(fields[2::3]):
+        if value in (b"unspecified", b"unset") or value.lower() in (b"utf-8", b"utf8"):
+            continue
+        if not _ascii_miss_safe(value, pattern, ignore_case):
             return "Ripgrep's default decoding may differ from working-tree-encoding."
     return ""
 

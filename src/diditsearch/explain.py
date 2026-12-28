@@ -543,11 +543,11 @@ def _attribute(rg, root, base, examples):
             paths[path]["rule"] = rule
 
 
-def _check_encoding(rg, root, eligible, text_paths):
+def _check_encoding(rg, root, eligible, text_paths, pattern, ignore_case):
     from .evidence_rules import encoding_issue
 
     try:
-        issue = encoding_issue(eligible, root, rg)
+        issue = encoding_issue(eligible, root, rg, pattern, ignore_case)
         if issue:
             return issue
         decoder = codecs.getincrementaldecoder("utf-8")()
@@ -810,7 +810,7 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
             raise _Incomplete(filter_reason)
         count = searched
         text_paths = (os.path.join(base, name) for name in text_names)
-        encoding = "" if matched else _check_encoding(rg, workspace or root, eligible, text_paths)
+        encoding = "" if matched else _check_encoding(rg, workspace or root, eligible, text_paths, pattern, ignore_case)
         if encoding and matches is not None:
             matches.encoding_issue = True
         # Count excluded names after searching so a large ignored tree cannot hide a verified hit.
