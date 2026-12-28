@@ -100,6 +100,20 @@ class PiAdapterTests(unittest.TestCase):
                     "details": {"linesTruncated": True}},
         })
 
+    def test_only_complete_hit_lists_count_as_matches(self):
+        hit = "warning:1: diagnostics"
+        for lines in (["No matches found", hit], [hit, "No matches found"], ["unknown", hit], [hit, "unknown"]):
+            with self.subTest(lines=lines):
+                content = [{"type": "text", "text": line} for line in lines]
+                self.write_tool(f"return {{content: {json.dumps(content)}}};")
+                run = self.run_adapter()
+                self.assertEqual((run.returncode, run.stdout), (2, b""))
+                self.assertIn(b"Unrecognized Pi grep output", run.stderr)
+
+        detail = "app.js:1: No matches found\\r\\napp.js:2: another match\\r\\n"
+        self.write_tool(f"return {{content: [{{type: 'text', text: {json.dumps(detail)}}}]}};")
+        self.assertEqual(self.response()["status"], "matched")
+
     def test_empty_result_keeps_native_text_with_no_skip_inference(self):
         self.write_tool(
             "if ('glob' in args && args.glob === null) throw new Error('null glob was forwarded');"
