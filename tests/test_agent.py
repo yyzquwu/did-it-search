@@ -27,6 +27,7 @@ class AgentTests(unittest.TestCase):
                "path": ["", 1, None, "a\0b", "p" * 1025, "dir/../x", r"a\..\x", "/root",
                         r"\x", r"C:\x", "C:x", r"\\host\share", "f:stream", ".git", "a/.GiT./x"],
                "glob": ["", 1, "g" * 513, "../x", "!/abs", r"C:\x", "**/.git/*", "x\0"],
+               "ignore_case": [0, 1, "true", None],
                "timeout": [0, -1, True, None, "5", 31, float("nan"), float("inf")],
                "root": [None, "", self.root / "missing", self.put("file"), r"\\host\share"]}
         with patch("diditsearch.agent._explain") as search:
@@ -78,6 +79,19 @@ class AgentTests(unittest.TestCase):
         miss = self.check("no_match", 2, "report_scoped_miss", pattern="Needle")
         self.assertEqual(miss["matching_files"], 0)
         self.check("no_match", 2, "report_scoped_miss", pattern="-needle.", glob="*.py")
+
+    def test_ignore_case_only_affects_literal_text(self):
+        self.put("src/api.py", "Legacy[0]\nCALL")
+        self.put("src/other.py", "legacy0\ncall")
+        self.put("src/config.PY", "legacy[0]\ncall")
+        self.put("src/ignored.py", "legacy[0]\ncall")
+        self.put(".gitignore", "src/ignored.py\n")
+        args = dict(path="src", glob="*.py", pattern="legacy[0]\ncall")
+        default = self.check("partial", 2, "review_file", **args)
+        self.assertEqual(default, diagnose_search(self.root, **args, ignore_case=False))
+        hit = self.check("matched", 2, "report_match", **args, ignore_case=True)
+        self.assertEqual(hit["matching_paths"], ["src/api.py"])
+        self.assertEqual(hit["skipped_paths"], default["skipped_paths"])
 
     def test_matching_paths_use_existing_search_and_cap_examples(self):
         for i in range(5):

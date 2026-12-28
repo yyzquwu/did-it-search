@@ -58,7 +58,7 @@ def _next(report, path, glob, skipped, ignore_parse_error):
     return {"action": "review_scope" if status == "no_files" else "report_scoped_miss"}
 
 
-def diagnose_search(root, pattern, path=".", glob=None, *, timeout=5.0) -> dict:
+def diagnose_search(root, pattern, path=".", glob=None, *, timeout=5.0, ignore_case=False) -> dict:
     """Diagnose one literal search. Only the operator supplies the trusted local root.
 
     All returned paths are workspace-relative. Exclusion examples are untrusted
@@ -75,13 +75,16 @@ def diagnose_search(root, pattern, path=".", glob=None, *, timeout=5.0) -> dict:
             raise ValueError(f"Expected a valid {name} of 1 to {limit} characters.")
     if not _relative(path) or glob and not _relative(glob.removeprefix("!")):
         raise ValueError("Use relative paths and globs without traversal or Git metadata.")
+    if not isinstance(ignore_case, bool):
+        raise ValueError("Expected a boolean for ignore_case.")
     if type(timeout) not in (int, float) or not 0 < timeout <= 30:
         raise ValueError("Timeout must be positive and at most 30 seconds.")
 
     root, target, rel = _scope(root, path)
     base = rel if target.is_dir() else rel.parent
     matches = _Matches()
-    report = _explain(pattern, target, glob, timeout=timeout, executable=_rg_path(), workspace=root, matches=matches)
+    report = _explain(pattern, target, glob, timeout=timeout, executable=_rg_path(),
+                      workspace=root, matches=matches, ignore_case=ignore_case)
     hits = [p.relative_to(root).as_posix() for p in matches.paths if p.is_relative_to(root)]
     skipped = []
     for item in report["skipped_paths"]:

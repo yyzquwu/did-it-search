@@ -34,6 +34,9 @@ class AgentCliTests(unittest.TestCase):
         tools = json.loads(schema.stdout)["tools"]
         self.assertEqual([t["name"] for t in tools], [TOOL])
         self.assertFalse(tools[-1]["inputSchema"]["additionalProperties"])
+        option = tools[0]["inputSchema"]["properties"]["ignore_case"]
+        self.assertEqual(option["type"], "boolean")
+        self.assertIs(option["default"], False)
         output = tools[0]["outputSchema"]
         self.assertNotIn("skipped_paths_withheld", output["required"])
         self.assertIs(output["properties"]["skipped_paths_withheld"]["const"], True)
@@ -89,7 +92,10 @@ class AgentCliTests(unittest.TestCase):
                 self.assertTrue(data["next_step"]["requires_approval"])
                 for i in range(5):
                     (self.root / f"visible{i}.py").write_text("legacy_export()")
+                folded = await client.call_tool(TOOL, {"pattern": "LEGACY_EXPORT", "ignore_case": True})
+                self.assertFalse(folded.isError, folded.content)
                 matches = await client.call_tool(TOOL, ARGS)
+                self.assertEqual(folded.structuredContent, matches.structuredContent)
                 self.assertEqual(matches.structuredContent["matching_files"], 5)
                 self.assertEqual(len(matches.structuredContent["matching_paths"]), 3)
                 self.assertEqual(matches.structuredContent, json.loads(matches.content[0].text))
