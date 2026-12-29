@@ -5,10 +5,13 @@ import os
 import re
 import stat
 import subprocess
+import sys
 import time
+from contextlib import ExitStack
 from heapq import nsmallest
 from itertools import chain, groupby, islice
 from pathlib import Path
+from queue import Empty, SimpleQueue
 from tempfile import TemporaryDirectory
 from threading import Thread
 from typing import Literal, TypedDict
@@ -22,9 +25,12 @@ _IGNORE_MARKERS = (".rgignore", ".ignore", ".gitignore", ".git")
 _CONTROL_NAMES = set(map(Path, _IGNORE_MARKERS))
 _IS_RESERVED = getattr(os.path, "isreserved", lambda name: Path(name).is_reserved())
 _LIST = ("--files", "--null")
-_SCAN = ("--no-mmap", "--null")
+_SCAN = ("--no-mmap", "--null", "--max-depth", "0")
 _EXAMPLE_LIMIT = 3
 _NESTED_LIMIT = 256
+# Amortize temporary config files and a local inventory over many paths.
+_LARGE_TREE = 512
+_INVALID_UTF8 = "Some searched text is invalid UTF-8. Check the encoding and retry with a UTF-8 copy."
 
 SkipKind = Literal["ignored", "hidden", "binary", "excluded"]
 
@@ -53,7 +59,9 @@ class ExplainReport(TypedDict):
 class _Matches:
     def __init__(self):
         self.ignore_parse_error = False
-        self.encoding_issue = False
+        self.encoding_note = None
+        self.limit = None
+        self.skipped_counts = {}
         self.count = 0
         self.paths = []
 
@@ -67,7 +75,21 @@ class _Incomplete(Exception):
     pass
 
 
-class _FilterLimit(_Incomplete):
+class _Limit(_Incomplete):
+    """Fixed, path-free budget messages safe for the agent reply."""
+
+
+class _ConfigUnavailable(Exception):
+    pass
+
+
+class _OutputLimit(_Limit):
+    def __init__(self, out, budget):
+        super().__init__("Search exceeded its ripgrep output limit.")
+        self.records = out[:out.rfind(b"\0", 0, budget) + 1]
+
+
+class _FilterLimit(_Limit):
     pass
 
 
@@ -79,6 +101,8 @@ def _record_incomplete(matches, exc):
     # Keep confirmed rule failures even if a later search phase hits a limit.
     if matches is not None and isinstance(exc, _IgnoreParseError):
         matches.ignore_parse_error = True
+    if matches is not None and isinstance(exc, _Limit):
+        matches.limit = str(exc)
 
 
 # rg reports malformed rules as warnings on an otherwise successful listing.
@@ -104,6 +128,8 @@ class _Ripgrep:
         self.deadline = deadline
         self.left = _OUTPUT_LIMIT
         self.runs = _PROCESS_LIMIT
+        self.scan_incomplete = False
+        self.config_failed = False
         if not executable:
             raise ValueError("ripgrep (rg) must be available on PATH.")
         self.command = (os.path.abspath(executable), "--no-config", "--no-follow", "--threads=1")
@@ -111,7 +137,7 @@ class _Ripgrep:
     def remaining(self):
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
-            raise _Incomplete("Search exceeded its time limit.")
+            raise _Limit("Search exceeded its time limit.")
         return remaining
 
     def _long_listing(self, cwd, args):
@@ -131,47 +157,71 @@ class _Ripgrep:
                     out.write(f"--glob={glob}\n")
             return self.run(cwd, *flags, config=config)
 
-    def run(self, cwd, *args, config=None, arg_limit=None):
+    def run(self, cwd, *args, config=None):
         self.remaining()
         if not self.runs:
-            raise _Incomplete("Search exceeded its ripgrep process limit.")
+            raise _Limit("Search exceeded its ripgrep process limit.")
         size = _arg_size((*self.command, *args))
-        if size > (arg_limit or _ARG_LIMIT):
+        if size > _ARG_LIMIT:
             if config is None and args[:2] == _LIST and "--glob" in args:
                 if size > _GLOB_LIMIT:
                     raise _FilterLimit("Search scope exceeded the command-line size limit.")
                 return self._long_listing(cwd, args)
-            raise _Incomplete("Search scope exceeded the command-line size limit.")
+            raise _Limit("Search scope exceeded the command-line size limit.")
         command, env = self.command, None
         if config is not None:
             command = tuple(arg for arg in command if arg != "--no-config")
             env = dict(os.environ, RIPGREP_CONFIG_PATH=str(config))
         self.runs -= 1
+        budget = self.left
         out, err = bytearray(), bytearray()
         with subprocess.Popen((*command, *args), cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
-            def read(pipe, dst, limit):
-                dst.extend(pipe.read(limit + 1))
-                if len(dst) > limit:
-                    proc.kill()
+            finished = SimpleQueue()
 
-            readers = (Thread(target=read, args=(proc.stdout, out, self.left)),
-                       Thread(target=read, args=(proc.stderr, err, min(8192, self.left))))
+            def wait(operation):
+                # Both queue and OS waits have platform-specific upper bounds.
+                # For very long searches, recheck the deadline one day at a time.
+                while True:
+                    try:
+                        return operation(timeout=min(self.remaining(), 86400))
+                    except (Empty, subprocess.TimeoutExpired):
+                        continue
+
+            def read(pipe, dst, limit):
+                try:
+                    with pipe:
+                        dst.extend(pipe.read(limit + 1))
+                except BaseException as exc:
+                    finished.put(exc)
+                else:
+                    finished.put(None)
+
             try:
-                for reader in readers:
-                    reader.start()
-                proc.wait(timeout=self.remaining())
-            except subprocess.TimeoutExpired as exc:
-                raise _Incomplete("Search exceeded its time limit.") from exc
+                # Readers own their pipes. If tree cleanup fails, closing a
+                # busy buffered stream in Popen.__exit__ would block again.
+                stdout, stderr = proc.stdout, proc.stderr
+                proc.stdout = proc.stderr = None
+                Thread(target=read, args=(stdout, out, self.left), daemon=True).start()
+                Thread(target=read, args=(stderr, err, min(8192, self.left)), daemon=True).start()
+                # React to either pipe without waiting for the other to close.
+                for _ in range(2):
+                    error = wait(finished.get)
+                    if error is not None:
+                        raise error
+                    if len(out) + len(err) > self.left or len(err) > 8192:
+                        break
+                else:
+                    wait(proc.wait)
             finally:
                 if proc.poll() is None:
+                    if os.name == "nt":
+                        from .runner import _kill_windows_tree
+                        _kill_windows_tree(proc)
                     proc.kill()
-                for reader in readers:
-                    if reader.ident is not None:
-                        reader.join()
             self.left -= len(out) + len(err)
             if self.left < 0 or len(err) > 8192:
-                raise _Incomplete("Search exceeded its ripgrep output limit.")
+                raise _OutputLimit(out, budget)
             return proc.returncode, out, err
 
 
@@ -243,7 +293,7 @@ def _files(rg, cwd, *args, paths=(".",)):
         ):
             raise _IgnoreParseError(message)
         raise _Incomplete(message)
-    return {cwd / name for name in _names(out)}
+    return {cwd / name for name in os.fsdecode(bytes(out)).split("\0") if name}
 
 
 def _selected(rg, target, directory, glob, workspace=None):
@@ -310,7 +360,7 @@ def _nested_inclusions(rg, outer, root, target, hidden, eligible, glob, possible
     if not missing:
         return set()
     if len(missing) > _NESTED_LIMIT:
-        raise _Incomplete("Too many ambiguous nested paths.")
+        raise _Limit("Too many ambiguous nested paths.")
     # Ripgrep must combine ancestor .ignore rules with *only* the inner Git rules.
     # Recreate just that hierarchy using empty files and bounded, regular rule files.
     with TemporaryDirectory() as tmp:
@@ -345,7 +395,7 @@ def _nested_inclusions(rg, outer, root, target, hidden, eligible, glob, possible
                         continue
                     data = _read_small(path, info)
                     if data is None or len(data) > rg.left:
-                        raise _Incomplete("Cannot verify nested ignore rules within the search budget.")
+                        raise _Limit("Cannot verify nested ignore rules within the search budget.")
                     rg.left -= len(data)
                     (dst / name).parent.mkdir(exist_ok=True)
                     (dst / name).write_bytes(data)
@@ -366,6 +416,8 @@ def _workspace_paths(rg, root, outer, target, hidden, glob=None, candidates=None
             _record_incomplete(matches, exc)
             # Still search verified files. A miss cannot be conclusive.
             incomplete = True
+    if root == target and outer is None:
+        return eligible, incomplete
     return {p for p in eligible if p.is_relative_to(target)}, incomplete
 
 
@@ -379,11 +431,25 @@ def _parents(target, files):
     return parents
 
 
+def _suffix(glob):
+    return glob[1:] if glob and re.fullmatch(r"\*\.[a-zA-Z0-9_]+", glob) else None
+
+
 def _positive_files(rg, target, eligible, glob):
+    # A literal extension needs no second listing of each visible parent.
+    suffix = _suffix(glob)
+    if suffix:
+        eligible = {p for p in eligible if p.name.endswith(suffix)}
+        if os.name != "nt":
+            depth = len(target.parts)
+            pending = {p for p in eligible if any(part.startswith(".") for part in p.parts[depth:-1])}
+            return eligible - pending, pending
     # Naming a directory explicitly bypasses hidden filtering. Defer those
     # candidates to the workspace walk, which can verify parent negations.
     hidden = {p for p in _parents(target, eligible) - {target} if _hidden(p)}
     pending = {p for p in eligible if not hidden.isdisjoint(p.parents)} if hidden else set()
+    if suffix:
+        return eligible - pending, pending
     parents = {p.parent for p in eligible - pending}
     # List direct children of approved parents in batches. No ignored sibling
     # tree can fill the output buffer before content search.
@@ -450,14 +516,21 @@ def _outer_group(rg, outer, parent, candidates, flags):
     return _files(rg, outer, *flags, *opts)
 
 
-def _batches(files, base, limit):
+def _batches(files, base, limit, *, config=False):
+    # Prefix even a path named '-' so ripgrep always opens a file instead of stdin.
+    if config:
+        names = (os.sep.join((".", *p.parts[len(base.parts):])) for p in sorted(files, key=str))
+    else:
+        names = ("." + os.sep + os.fspath(p.relative_to(base)) for p in sorted(files))
+    yield from _name_batches(names, limit, config)
+
+
+def _name_batches(names, limit, config):
     batch, used = [], 0
-    for path in sorted(files):
-        # Prefix even a path named '-' so ripgrep always opens a file instead of stdin.
-        name = "." + os.sep + os.fspath(path.relative_to(base))
-        size = _arg_size((name,)) + 1
+    for name in names:
+        size = len(name.encode("utf-8")) + 1 if config else _arg_size((name,)) + 1
         if size > limit:
-            raise _Incomplete("A search path exceeded the command-line size limit.")
+            raise _Limit("A search path exceeded the command-line size limit.")
         if used + size > limit:
             yield batch
             batch, used = [], 0
@@ -465,6 +538,118 @@ def _batches(files, base, limit):
         used += size
     if batch:
         yield batch
+
+
+def _scan_files(rg, base, flags, paths, use_config):
+    """Return name records, clean exit and batch coverage for a filename-only scan."""
+    if use_config:
+        # Missing statistics signal an ignored config. Only prefixed
+        # relative names follow the marker, one argument per line.
+        with ExitStack() as stack:
+            try:
+                tmp = stack.enter_context(TemporaryDirectory())
+                config = Path(tmp) / "paths"
+                config.write_text("--stats\n" + "\n".join(paths), encoding="utf-8", newline="\n")
+            except OSError as exc:
+                raise _ConfigUnavailable from exc
+            code, out, err = rg.run(base, *_SCAN, "--max-count", "1", *flags, "--", config=config)
+    else:
+        # Keep checking counts when a config batch is retried via argv.
+        stats_flags = ("--stats", "--max-count", "1") if rg.config_failed else ()
+        code, out, err = rg.run(base, *_SCAN, *stats_flags, *flags, "--", *paths)
+
+    # Explicit directories are skipped at depth zero. The stats suffix
+    # follows the last NUL, so even a filename containing newlines is safe.
+    names, _, stats = out.rpartition(b"\0")
+    count = re.search(rb"(?m)^(\d+) files searched\r?$", stats)
+    clean = code in (0, 1) and not err
+    full = int(count[1]) == len(paths) if count else not (use_config or rg.config_failed)
+    rg.scan_incomplete |= not clean or not full
+    if use_config and not count:
+        raise _ConfigUnavailable
+    return names, clean, full
+
+
+def _check_encoding(rg, base, names, use_config):
+    # A Unicode regex spans a whole line only if every byte decodes.
+    flags = ("--text", "--invert-match", "--line-regexp", "--files-with-matches", "-e", ".*")
+    limit = _ARG_LIMIT - _arg_size((*rg.command, *_SCAN, *flags, "--")) - 128
+    if not use_config:
+        batches = list(_name_batches(names, limit, False))
+        # Even small grouped scans can leave too few launches for argv.
+        if len(batches) > rg.runs and not rg.config_failed and sys.getfilesystemencoding() == "utf-8":
+            use_config = all(name.isprintable() and not name[-1].isspace() for name in names)
+    if use_config:
+        batches = _name_batches(names, _GLOB_LIMIT, True)
+    for batch in batches:
+        out, clean, full = _scan_files(rg, base, flags, batch, use_config)
+        rg.remaining()
+        if not clean or not full:
+            raise _Incomplete("Incomplete UTF-8 scan.")
+        if out:
+            return _INVALID_UTF8
+    return None
+
+
+def _classify(rg, base, batch, use_config):
+    # Print only binary names in large batches. On read errors require
+    # positive evidence of text before accepting any matches.
+    clean = True
+    if use_config:
+        flags = ("--text", "--files-with-matches", "-e", r"\x00")
+        out, clean, full = _scan_files(rg, base, flags, batch, use_config)
+        if clean and full:
+            excluded = _names(out)
+            binary_names = {"." + os.sep + str(p) for p in excluded}
+            paths = [name for name in batch if name not in binary_names]
+            if len(batch) - len(paths) != len(excluded):
+                raise _Incomplete("Unexpected binary file names.")
+            return paths, excluded, True
+
+    flags = ("--text", "--files-without-match", "-e", r"\x00")
+    out, verified, full = _scan_files(rg, base, flags, batch, use_config)
+    text = _names(out)
+    paths = [name for name in batch if Path(name) in text]
+    excluded = set(map(Path, batch)) - text if full else set()
+    # Ordinary argv scans have no count. Depth zero silently skips directories.
+    if not use_config and any(not (base / p).is_file() for p in excluded):
+        rg.scan_incomplete = True
+        excluded.clear()
+    return paths, excluded, clean and verified
+
+
+def _inventory(rg, target, suffix, known, *, hidden=False):
+    # Count only additional names. Hidden exclusions have their own allowance
+    # and are collected after the visible verdict and examples are known.
+    files = set()
+    known_names = set(map(str, known))
+    prefix = len(os.fsencode(target))
+    left = _OUTPUT_LIMIT
+    stack = [target]
+    while stack:
+        parent = stack.pop()
+        with os.scandir(parent) as entries:
+            for entry in entries:
+                rg.remaining()
+                if os.path.normcase(entry.name) == ".git" or entry.is_symlink():
+                    continue
+                attrs = entry.stat(follow_symlinks=False).st_file_attributes if os.name == "nt" else 0
+                if attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    continue
+                included = suffix and entry.name.endswith(suffix)
+                dot = entry.name.startswith(".") or attrs & stat.FILE_ATTRIBUTE_HIDDEN
+                if dot and not (hidden or included):
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append(parent / entry.name)
+                elif (not suffix or included) and entry.is_file(follow_symlinks=False):
+                    if entry.path in known_names:
+                        continue
+                    left -= len(os.fsencode(entry.path)) - prefix + 2
+                    if left < 0:
+                        raise _Limit("Search exceeded its inventory limit.")
+                    files.add(parent / entry.name)
+    return files
 
 
 def _skip(base, path, kind, *, is_dir=False) -> SkippedPath:
@@ -564,8 +749,8 @@ def explain(pattern, path=".", glob=None, *, timeout=5.0) -> ExplainReport:
 
     files_searched counts eligible text files searched, including empty files. NUL
     bytes after ripgrep's default decoding indicate binary data. Ignored or binary
-    inputs in the selected scope make a miss partial. Invalid UTF-8 makes a
-    miss incomplete if the literal can match non-ASCII text. Default hidden filtering
+    inputs in the selected scope make a miss partial. A miss that could match
+    non-ASCII text also requires UTF-8 validation. Default hidden filtering
     retains its original search status. A confirmed text match takes precedence
     over exclusions and interruptions. The count is unknown if the eligible search
     is interrupted.
@@ -662,56 +847,68 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         multiline = ("--multiline",) if "\n" in pattern else ()
         case_flag = "--ignore-case" if ignore_case else "--case-sensitive"
         literal = ("--fixed-strings", case_flag, *multiline, "-e", pattern)
+        limit = _ARG_LIMIT - _arg_size((*rg.command, *_SCAN, "--files-with-matches", *literal, "--")) - 128
+
         # Unicode simple case folding includes long s and the Kelvin sign.
         check_utf8 = not pattern.isascii() or (ignore_case and any(c in "sSkK" for c in pattern))
-        # Leave room for the third pass within the same process budget.
-        # Windows command lines still need the smaller bound.
-        scan_limit = 2 * _ARG_LIMIT if check_utf8 and os.name == "posix" else _ARG_LIMIT
-        limit = scan_limit - _arg_size((*rg.command, *_SCAN, "--files-with-matches", *literal, "--")) - 128
-
+        text_names = []
         filter_reason = None
         used_fallback = False
-        text_batches = []
 
-        def record_binary(batch, text):
+        def record_binary(excluded):
             nonlocal binary, binaries, examples
-            binary += len(batch) - len(text)
-            names = (base / name for name in map(Path, batch)
-                     if name not in text and Path(name.name) not in _CONTROL_NAMES)
+            binary += len(excluded)
+            names = (base / name for name in excluded if Path(name.name) not in _CONTROL_NAMES)
             binaries = nsmallest(_EXAMPLE_LIMIT, chain(binaries, names), key=Path.as_posix)
             examples = [_skip(base, name, "binary") for name in binaries]
 
-        def scan(batch, *, grouped=False):
-            nonlocal incomplete, matched, searched
-            code, out, err = rg.run(
-                base, *_SCAN, "--text", "--files-without-match", "-e", r"\x00", "--", *batch, arg_limit=scan_limit,
-            )
-            text = _names(out)
-            clean = code in (0, 1) and not err
-            if not clean:
+        large = directory and len(eligible) >= _LARGE_TREE and root == target and outer is None
+        suffix = _suffix(glob)
+        compact = large and (glob is None or suffix is not None)
+        # Fall back to argv for names that config would split, trim or fail to decode.
+        use_config = large and sys.getfilesystemencoding() == "utf-8" and all(
+            str(p).isprintable() and not p.name[-1].isspace() for p in chain(eligible, pending)
+        )
+
+        def confirm(paths, out):
+            nonlocal matched
+            # Require exact argv names, including the relative path prefix.
+            hits = set(os.fsdecode(bytes(out)).split("\0"))
+            hits.discard("")
+            confirmed = hits.intersection(paths)
+            if confirmed:
+                matched = True
+                if matches is not None:
+                    matches.add(base, confirmed)
+            return confirmed == hits
+
+        def scan(batch, *, grouped=False, config=False):
+            nonlocal incomplete, searched
+            paths, excluded, classified = _classify(rg, base, batch, config)
+            if not classified:
                 if grouped:
                     raise _Incomplete("Incomplete binary check.")
                 incomplete = True
-            elif not grouped:
-                record_binary(batch, text)
-            paths = [name for name in batch if Path(name) in text]
+            elif not grouped and not config:
+                record_binary(excluded)
+            clean = classified
             if paths:
-                code, out, err = rg.run(
-                    base, *_SCAN, "--files-with-matches", *literal, "--", *paths, arg_limit=scan_limit,
-                )
-                hits = _names(out)
-                clean &= code in (0, 1) and not err
+                flags = ("--files-with-matches", *literal)
+                try:
+                    out, ok, full = _scan_files(rg, base, flags, paths, config)
+                except _OutputLimit as exc:
+                    confirm(paths, exc.records)
+                    raise
+                clean &= ok and full
                 if grouped and not clean:
                     raise _Incomplete("Incomplete literal search.")
-                matched |= bool(hits)
-                if matches is not None and hits:
-                    matches.add(base, hits)
+                clean &= confirm(paths, out)
                 searched += len(paths)
                 if check_utf8 and not matched:
-                    text_batches.append(paths)
+                    text_names.extend(paths)
                 incomplete |= not clean
-            if grouped:
-                record_binary(batch, text)
+            if grouped or (config and classified):
+                record_binary(excluded)
             return clean
 
         def fallback(files, flags, reason):
@@ -743,8 +940,8 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                         rg.remaining()
                         try:
                             verified = _restricted(rg, outer, path, {path}, *flags)
-                        except _FilterLimit:
-                            filter_reason = reason
+                        except _FilterLimit as exc:
+                            filter_reason = exc if matches is not None else reason
                             continue
                         if not verified:
                             if path.is_file():
@@ -766,9 +963,9 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                     files.intersection_update(_restricted(rg, outer, target, files, *flags))
                 except _FilterLimit as exc:
                     used_fallback = True
-                    fallback(files, flags, str(exc))
+                    fallback(files, flags, exc)
                     return
-            yield from _batches(files, base, limit)
+            yield from _batches(files, base, _GLOB_LIMIT if use_config else limit, config=use_config)
 
         def batches():
             nonlocal incomplete
@@ -785,28 +982,27 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                 eligible.update(recovered)
 
         for batch in batches():
-            scan(batch)
+            if not rg.config_failed:
+                try:
+                    scan(batch, config=use_config)
+                    continue
+                except _ConfigUnavailable:
+                    rg.config_failed = True
+            # Remaining config batches can also exceed the argv cap.
+            for small in _batches((base / name for name in batch), base, limit):
+                scan(small)
         if incomplete:
             raise _Incomplete("Ripgrep could not read or search all eligible files.")
         if filter_reason:
-            raise _Incomplete(filter_reason)
+            raise filter_reason
         count = searched
-        invalid_utf8 = False
-        if not matched and text_batches:
-            # Validate only after all hits have had the full search budget.
-            # A Unicode dot can span a whole line only if every byte decodes.
-            for paths in text_batches:
-                code, out, err = rg.run(
-                    base, *_SCAN, "--text", "--invert-match", "--line-regexp", "--files-with-matches",
-                    "-e", ".*", "--", *paths, arg_limit=scan_limit,
-                )
-                if code not in (0, 1) or err:
-                    raise _Incomplete("Incomplete UTF-8 check.")
-                if out:
-                    invalid_utf8 = True
-                    break
+        if rg.scan_incomplete:
+            raise _Incomplete("Incomplete file scan.")
         # Count excluded names after searching so a large ignored tree cannot hide a verified hit.
-        selected = scope | _selected(rg, target, directory, glob) if directory else scope
+        if compact:
+            selected = scope | _inventory(rg, target, suffix, scope)
+        else:
+            selected = scope | _selected(rg, target, directory, glob) if directory else scope
         skipped = dict.fromkeys(selected - eligible, "ignored")
         ignored = len(skipped)
         # The search verdict is known. Extra evidence can use only the remaining budget.
@@ -814,7 +1010,11 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         try:
             examples = _sample(base, selected, skipped, binaries, rg.remaining)
             if directory:
-                all_selected = _files(rg, target, "--no-ignore", "--hidden", *glob_args) | selected
+                if compact:
+                    inventory = _inventory(rg, target, suffix, selected, hidden=True)
+                else:
+                    inventory = _files(rg, target, "--no-ignore", "--hidden", *glob_args)
+                all_selected = inventory | selected
                 hidden_paths = {p for p in all_selected - selected if Path(p.name) not in _CONTROL_NAMES}
                 if hidden_paths:
                     # A local rule can unhide a name below a workspace exclusion.
@@ -852,6 +1052,10 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
     except (ValueError, TypeError) as exc:
         return _result("error", str(exc), skipped_paths=examples)
 
+    if matches is not None and not extra_detail:
+        # The inventory includes eligible files and rule files omitted from examples.
+        inventory = all_selected if directory else selected
+        matches.skipped_counts = {"hidden or ignored": len(inventory) - len(eligible), "binary": binary}
     if workspace is None and not extra_detail and any(item["kind"] == "ignored" for item in examples):
         try:
             _attribute(rg, root, base, examples)
@@ -861,13 +1065,21 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         detail = "No files were selected by the requested scope." + _skip_note(ignored, hidden, binary)
         return _result("no_files", detail + extra_detail, 0, skipped_paths=examples, coverage_complete=not extra_detail)
 
+    encoding_note = None
     detail = "Found no literal match in the searched text files." if searched else "No eligible text files were searched."
     if matched:
         detail = "Found a literal match."
-    elif invalid_utf8:
-        if matches is not None:
-            matches.encoding_issue = True
-        extra_detail += " Some searched text is invalid UTF-8. Check the encoding and retry with a UTF-8 copy."
-    status = "matched" if matched else "partial" if ignored or binary or invalid_utf8 else "no_match"
+    elif text_names and not extra_detail:
+        try:
+            encoding_note = _check_encoding(rg, base, text_names, use_config and not rg.config_failed)
+        except (_Incomplete, _ConfigUnavailable, OSError) as exc:
+            encoding_note = "Text encoding could not be checked."
+            if isinstance(exc, _Limit):
+                encoding_note += f" {exc}"
+        if encoding_note:
+            extra_detail = " " + encoding_note
+            if matches is not None:
+                matches.encoding_note = encoding_note
+    status = "matched" if matched else "partial" if ignored or binary or encoding_note else "no_match"
     return _result(status, detail + _skip_note(ignored, hidden, binary) + extra_detail, searched,
                    skipped_paths=examples, coverage_complete=not extra_detail)

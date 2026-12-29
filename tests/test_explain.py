@@ -53,6 +53,7 @@ class ExplainTests(unittest.TestCase):
                     result = diagnose_search(self.root, query, ignore_case=True)
                     self.assertEqual(result["status"], "partial")
                     self.assertFalse(result["coverage_complete"])
+                    self.assertIn("invalid UTF-8", result["summary"])
                     self.assertEqual(result["next_step"], {"action": "review_encoding", "requires_approval": True})
                 result = diagnose_search(self.root, "find", ignore_case=True)
                 self.assertEqual(result["status"], "no_match")

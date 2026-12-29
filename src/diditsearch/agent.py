@@ -1,8 +1,9 @@
 """Workspace-scoped literal search diagnostics for agents."""
 
 import os
+from pathlib import PurePath
 
-from .explain import _explain, _Matches, _path, _rg_path
+from .explain import _explain, _INVALID_UTF8, _Matches, _path, _rg_path
 
 
 def _relative(name):
@@ -34,7 +35,26 @@ def _scope(root, path):
         raise ValueError("Expected a local workspace directory and an unlinked path inside it.") from None
 
 
-def _next(report, path, glob, skipped, matches):
+def _summary(report, matches):
+    if matches.encoding_note:
+        return matches.encoding_note
+    if not report["coverage_complete"]:
+        warning = "There may be more matches." if report["status"] == "matched" else ""
+        return " ".join(filter(None, (warning, matches.limit)))
+    searched = report["files_searched"]
+    files = f"{searched} text file{'s' if searched != 1 else ''}"
+    if not searched:
+        message = "No text files searched."
+    elif report["status"] == "matched":
+        message = f"Match found. Searched {files}."
+    else:
+        message = f"No match in the {files} searched."
+    counts = [f"{n} {kind} file{'s' if n != 1 else ''}"
+              for kind, n in matches.skipped_counts.items() if n]
+    return message + (" Skipped " + ", ".join(counts) + "." if counts else "")
+
+
+def _next(report, path, glob, skipped, matches, pattern):
     status = report["status"]
     if status == "matched":
         return {"action": "report_match"}
@@ -44,19 +64,34 @@ def _next(report, path, glob, skipped, matches):
         action = {"Invalid ripgrep glob.": "check_glob",
                   "ripgrep (rg) must be available on PATH.": "check_ripgrep"}
         return {"action": action.get(report["detail"], "check_search")}
+    if matches.encoding_note == _INVALID_UTF8:
+        return {"action": "review_encoding", "requires_approval": True}
     if matches.ignore_parse_error:
         return {"action": "review_ignore_rules", "requires_approval": True}
-    if matches.encoding_issue:
-        return {"action": "review_encoding", "requires_approval": True}
     if not report["coverage_complete"]:
         return {"action": "narrow_scope"}
     if status == "no_files" and glob is not None and all(p["kind"] == "excluded" for p in report["skipped_paths"]):
         return {"action": "review_glob", "path": path, "glob": None, "requires_approval": True}
     if status == "partial" or report["skipped_paths"]:
+        positive = glob and not glob.startswith(("!", "#")) and glob not in {"*", "**", "**/*"}
         for item in skipped:
-            if not item["is_dir"] and item["kind"] in {"hidden", "ignored"}:
+            if item["is_dir"]:
+                if positive and status == "no_files" and item["kind"] == "hidden":
+                    return {"action": "review_exclusions", "path": item["path"], "requires_approval": True}
+                continue
+            if item["kind"] not in {"hidden", "ignored"}:
+                continue
+            # Examples already passed the engine's glob and the output path filter.
+            name = PurePath(item["path"])
+            text = name.suffix.lower() in {
+                ".py", ".js", ".ts", ".jsx", ".tsx", ".go", ".rs", ".java", ".c", ".h", ".cpp",
+                ".rb", ".php", ".sh", ".sql", ".html", ".css", ".txt", ".md", ".json", ".toml", ".yml", ".yaml",
+            }
+            related = len(pattern) >= 3 and pattern.casefold() in name.stem.casefold()
+            if item["path"] == path or (text and (positive or related)):
                 return {"action": "review_file", "path": item["path"], "requires_approval": True}
-        return {"action": "review_exclusions", "requires_approval": True}
+        if not report["files_searched"]:
+            return {"action": "review_exclusions", "requires_approval": True}
     return {"action": "review_scope" if status == "no_files" else "report_scoped_miss"}
 
 
@@ -101,8 +136,10 @@ def diagnose_search(root, pattern, path=".", glob=None, *, timeout=5.0, ignore_c
         "schema_version": 1, "status": report["status"], "coverage_complete": report["coverage_complete"],
         "files_searched": report["files_searched"], "skipped_paths": skipped,
         "matching_files": matches.count, "matching_paths": [p for p in hits if len(p) <= 1024 and _relative(p)],
-        "next_step": _next(report, rel.as_posix(), glob, skipped, matches),
+        "next_step": _next(report, rel.as_posix(), glob, skipped, matches, pattern),
     }
+    if summary := _summary(report, matches):
+        result["summary"] = summary
     if len(skipped) < len(report["skipped_paths"]):
         result["skipped_paths_withheld"] = True
     return result

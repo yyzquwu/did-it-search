@@ -39,6 +39,8 @@ class AgentCliTests(unittest.TestCase):
         self.assertIs(option["default"], False)
         output = tools[0]["outputSchema"]
         self.assertNotIn("skipped_paths_withheld", output["required"])
+        self.assertNotIn("summary", output["required"])
+        self.assertEqual(output["properties"]["summary"], {"type": "string"})
         self.assertIs(output["properties"]["skipped_paths_withheld"]["const"], True)
         for description in (tools[0]["description"], output["properties"]["next_step"]["description"]):
             self.assertIn("review_ignore_rules", description)
@@ -46,6 +48,8 @@ class AgentCliTests(unittest.TestCase):
             self.assertIn("Ask before reviewing the rule", description)
             self.assertIn("search a narrower path", description)
         self.assertIn("sampled skipped paths", tools[0]["description"])
+        self.assertIn("A miss only applies to searched text.", tools[0]["description"])
+        self.assertIn("coverage_complete=true and files_searched>0", tools[0]["description"])
         self.assertIn("output filter", tools[0]["description"])
         self.assertIn("coverage_complete=true means exclusions were accounted for in scope, "
                       "not that every file was searched.",
@@ -60,7 +64,7 @@ class AgentCliTests(unittest.TestCase):
         self.assertEqual(result["status"], "partial")
         self.assertEqual(result["matching_paths"], [])
         self.assertEqual(result["matching_files"], 0)
-        self.assertEqual(result["next_step"], {"action": "review_file", "path": "caller.py", "requires_approval": True})
+        self.assertEqual(result["next_step"], {"action": "review_exclusions", "requires_approval": True})
         for raw in (b"{", b"[]", b" " * 65537, json.dumps(BAD).encode()):
             err = cli(*call, data=raw)
             self.assertEqual((err.returncode, err.stdout), (2, b""))
@@ -153,7 +157,7 @@ class AgentEvidenceTests(unittest.TestCase):
             hidden = self.root / name
             hidden.parent.mkdir(parents=True, exist_ok=True)
             hidden.write_text("legacy_export()")
-            yield label, ARGS, "no_match", "review_exclusions", []
+            yield label, ARGS, "no_match", "report_scoped_miss", []
             hidden.unlink()
 
         (self.root / ".hook:legacy").write_text("legacy_export()")
@@ -162,7 +166,7 @@ class AgentEvidenceTests(unittest.TestCase):
         main.write_text("legacy_export()")
         yield "hit", ARGS, "matched", "report_match", []
         (self.root / ".visible").write_text("legacy_export()")
-        yield "mixed", {**ARGS, "pattern": "absent"}, "no_match", "review_file", [
+        yield "mixed", {**ARGS, "pattern": "absent"}, "no_match", "report_scoped_miss", [
             {"path": ".visible", "kind": "hidden", "is_dir": False}
         ]
 
@@ -173,14 +177,17 @@ class AgentEvidenceTests(unittest.TestCase):
                 step = {"action": action}
                 if action.startswith("review_"):
                     step["requires_approval"] = True
-                if skipped:
-                    step["path"] = ".visible"
                 expected = dict(schema_version=1, status=status, coverage_complete=status != "partial",
                                 files_searched={"partial": None, "no_files": 0}.get(status, 1),
                                 skipped_paths=skipped, matching_files=int(status == "matched"),
                                 matching_paths=["main.py"] if status == "matched" else [], next_step=step)
                 if status != "partial":
                     expected["skipped_paths_withheld"] = True
+                    message = {"matched": "Match found. Searched 1 text file.",
+                               "no_files": "No text files searched.",
+                               "no_match": "No match in the 1 text file searched."}
+                    counts = "2 hidden or ignored files" if skipped else "1 hidden or ignored file"
+                    expected["summary"] = f"{message[status]} Skipped {counts}."
                 self.assertEqual(result, expected)
 
     def test_python_evidence(self):
