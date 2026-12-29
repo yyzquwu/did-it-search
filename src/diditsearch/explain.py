@@ -3,12 +3,11 @@
 import math
 import os
 import re
-import signal
 import stat
 import subprocess
 import sys
 import time
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack
 from contextvars import ContextVar
 from heapq import nsmallest
 from itertools import chain, groupby, islice
@@ -226,8 +225,7 @@ class _Ripgrep:
         self.runs -= 1
         budget = self.left
         out, err = bytearray(), bytearray()
-        group = self.stop is not None and os.name == "posix"
-        with subprocess.Popen((*command, *args), cwd=cwd, env=env, start_new_session=group, stdin=subprocess.DEVNULL,
+        with subprocess.Popen((*command, *args), cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
             finished = SimpleQueue()
 
@@ -267,11 +265,7 @@ class _Ripgrep:
                 else:
                     wait(proc.wait)
             finally:
-                # A launcher may have exited while its child still holds the pipes.
-                if group and proc.returncode is None:
-                    with suppress(ProcessLookupError):
-                        os.killpg(proc.pid, signal.SIGKILL)
-                elif proc.poll() is None:
+                if proc.poll() is None:
                     if os.name == "nt":
                         from .runner import _kill_windows_tree
                         _kill_windows_tree(proc)

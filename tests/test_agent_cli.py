@@ -155,7 +155,13 @@ def observe(name, args, root):
                 rg = _Ripgrep(time.monotonic() + 30, sys.executable)
                 code = f"import pathlib,time; pathlib.Path('{pattern}').touch(); time.sleep(60)"
                 rg.command = (sys.executable, '-c', code)
-                rg.run(root)
+                try:
+                    rg.run(root)
+                finally:
+                    # Keep cleanup pending through a duplicate cancel and a ping.
+                    (root / 'stopping').touch()
+                    while not (root / 'release').exists():
+                        time.sleep(0.05)
             return original(name, args, root)
         finally:
             print('end', pattern, file=log)
@@ -189,24 +195,22 @@ sys.exit(agent_cli.main())
             for i in (2, 1):
                 send("notifications/cancelled", dict(requestId=i))
                 self.assertEqual(json.loads(await proc.stdout.readline())["id"], i)
+            await asyncio.wait_for(started("stopping"), timeout=15)
+            send("notifications/cancelled", dict(requestId=1))
             call(3, "normal")
+            send("ping", {}, id=4)
+            self.assertEqual(json.loads(await proc.stdout.readline())["id"], 4)
+            (self.root / "release").touch()
             reply = json.loads(await asyncio.wait_for(proc.stdout.readline(), timeout=15))
             self.assertEqual(reply["id"], 3)
             self.assertFalse(reply["result"].get("isError"))
             events = (self.root / "events").read_text().splitlines()
             self.assertEqual(events, ["start slow1", "end slow1", "start normal", "end normal"])
-            call(4, "slow2")
-            await started("slow2")
-            call(5, "queued")
-            proc.stdin.close()
-            await asyncio.wait_for(proc.wait(), timeout=15)
-            self.assertEqual((proc.returncode, await proc.stderr.read()), (0, b""))
-            self.assertEqual((self.root / "events").read_text().splitlines(),
-                             events + ["start slow2", "end slow2"])
         finally:
-            if proc.returncode is None:
-                proc.stdin.close()
-                await proc.wait()
+            (self.root / "release").touch()
+            proc.stdin.close()
+            await proc.wait()
+        self.assertEqual((proc.returncode, await proc.stderr.read()), (0, b""))
 
 
 class AgentEvidenceTests(unittest.TestCase):

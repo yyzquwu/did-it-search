@@ -92,37 +92,28 @@ async def _serve(root):
     # Share validation with JSON mode. Never echo client input in validation errors.
     @server.call_tool(validate_input=False)
     async def call(name, arguments):
-        async with lock:
-            # to_thread copies the request context. Keep the lock until the
-            # worker has reaped its child and removed any temporary files.
-            stop = Event()
-            _cancel_search.set(stop)
-            worker = asyncio.create_task(asyncio.to_thread(_call, name, arguments, root))
-            try:
-                result = await asyncio.shield(worker)
-            except asyncio.CancelledError:
-                stop.set()
-                with anyio.CancelScope(shield=True):
-                    await asyncio.gather(worker, return_exceptions=True)
-                raise
+        # The request can end immediately on cancellation. Only the worker
+        # releases the lock, after the child and temporary files are gone.
+        await lock.acquire()
+        stop = Event()
+        _cancel_search.set(stop)
+        worker = asyncio.create_task(asyncio.to_thread(_call, name, arguments, root))
+        worker.add_done_callback(finished)
+        try:
+            result = await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            stop.set()
+            raise
         return [TextContent(type="text", text=json.dumps(result, separators=(",", ":")))], result
 
-    async def lines():
-        async for line in anyio.wrap_file(sys.stdin):
-            yield line
-        # Older SDKs wait for all queued requests on EOF.
-        session.cancel()
+    def finished(worker):
+        lock.release()
+        if not worker.cancelled():
+            worker.exception()  # Retrieve errors even if the requester has gone away.
 
-    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
-    # Own the output buffer so a disconnect during a cancellation reply
-    # cannot leave a failed flush for interpreter shutdown.
-    try:
-        with open(sys.stdout.fileno(), "w", encoding="utf-8", newline="\n", closefd=False) as output:
-            with anyio.CancelScope() as session:
-                async with stdio_server(stdin=lines(), stdout=anyio.wrap_file(output)) as streams:
-                    await server.run(*streams, server.create_initialization_options())
-    except* BrokenPipeError:
-        pass
+    sys.stdout.reconfigure(encoding="utf-8", newline="\n")
+    async with stdio_server(stdout=anyio.wrap_file(sys.stdout)) as streams:
+        await server.run(*streams, server.create_initialization_options())
 
 
 def main():
