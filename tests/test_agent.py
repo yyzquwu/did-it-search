@@ -306,10 +306,12 @@ class AgentTests(unittest.TestCase):
 
     def test_literal_notice_is_selective(self):
         self.put("main.py", r"actual\s+text")
-        for pattern in (r"fn\s+build", r"\bname\b", r"call\(", "begin.*end"):
+        for pattern in (r"fn\s+build", r"\bname\b", r"call\(", "begin.*end",
+                        r"\bload_settings", r"^\bload_settings"):
             miss = self.check("no_match", 1, "report_scoped_miss", pattern=pattern)
             self.assertIn("literal", miss["summary"])
-        for pattern in ("foo(", "a.b", "[0]", "x*y", r"C:\src\bin", r"file\\settings"):
+        for pattern in ("foo(", "a.b", "[0]", "x*y", r"C:\src\bin", r"file\\settings",
+                        r"C:\build\src", r"src\build", r"\sload_settings"):
             miss = self.check("no_match", 1, "report_scoped_miss", pattern=pattern)
             self.assertNotIn("literal", miss["summary"])
         hit = self.check("matched", 1, "report_match", pattern=r"actual\s+text")

@@ -37,7 +37,7 @@ def _scope(root, path):
 
 
 # Match syntax in the query, never compile or execute the caller's pattern.
-_REGEX_SYNTAX = re.compile(r"(?<!\\)\\(?:[sb](?!\w)|\()|\.\*")
+_REGEX_SYNTAX = re.compile(r"^\^?\\b(?=\w)|(?<!\\)\\(?:[sb](?!\w)|\()|\.\*")
 
 
 def _summary(report, matches, pattern):
