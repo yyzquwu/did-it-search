@@ -49,7 +49,8 @@ _TOOLS = {
                                       "path and glob with ignore_case: true. After a miss, the tool can spend "
                                       "up to 250 ms total checking other capitalization and visible text files "
                                       "in the same folder without the filename glob, but review_glob still "
-                                      "requires approval. Checks can time out without a hint."}},
+                                      "requires approval. Checks can time out without a hint. "
+                                      "For review_variant, inspect path at line (one-based) for a possible variant."}},
     ),
 }
 
