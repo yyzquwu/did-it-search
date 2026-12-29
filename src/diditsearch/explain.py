@@ -818,7 +818,8 @@ def explain(pattern, path=".", glob=None, *, timeout=5.0) -> ExplainReport:
     return _explain(pattern, path, glob, timeout=timeout, executable=_rg_path())
 
 
-def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matches=None, ignore_case=False):
+def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matches=None, ignore_case=False,
+             cli_counts=None):
     started = time.monotonic()
     matched = False
     searched = ignored = hidden = binary = 0
@@ -1104,6 +1105,9 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
     except (ValueError, TypeError) as exc:
         return _result("error", str(exc), skipped_paths=examples)
 
+    if cli_counts is not None and not extra_detail:
+        # Use the same totals as _skip_note, including ignored rule files absent from examples.
+        cli_counts.update(ignored=ignored, hidden=hidden, binary=binary)
     if matches is not None and not extra_detail:
         # The inventory includes eligible files and rule files omitted from examples.
         inventory = all_selected if directory else selected

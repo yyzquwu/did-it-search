@@ -81,8 +81,8 @@ def _demo(cases) -> None:
         print("$", _shell_command(["rg", *search]))
         print("exit 1 | stdout: (empty)")
         print(f"\n$ did-it-search explain {pattern} . --timeout {timeout}")
-        report = _diagnose(pattern, ".", timeout=timeout, executable=exe)
-        _render(report, sys.stdout, display_exe="rg")
+        report, skipped_count = _diagnose(pattern, ".", timeout=timeout, executable=exe)
+        _render(report, sys.stdout, skipped_count=skipped_count, display_exe="rg")
         follow_up = report["follow_up_argv"]
         caller = "generated/client.ts"
         if not follow_up or Path(follow_up[-1]) != Path(caller):

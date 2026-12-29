@@ -62,7 +62,9 @@ class CliTests(unittest.TestCase):
             output = demo.stdout.decode().replace("\\", "/")
             order = ["exit 1 | stdout: (empty)", "did-it-search explain legacy_export .",
                      "partial", "Skipped: generated/client.ts (ignored)", ".gitignore:1  generated/",
-                     "To check only that file", "temporary demo repository", "generated/client.ts:1:legacy_export();"]
+                     "only the filename", "temporary demo repository"]
+            self.assertEqual(output.splitlines()[-1], "generated/client.ts")
+            self.assertNotIn("legacy_export();", output)
             indexes = [output.index(part) for part in order]
             self.assertEqual(indexes, sorted(indexes))
             self.assertEqual(list(temp.iterdir()), [])
