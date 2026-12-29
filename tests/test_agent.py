@@ -177,7 +177,8 @@ class AgentTests(unittest.TestCase):
 
         def observe(rg, cwd, *args, **kwargs):
             code, out, err = run(rg, cwd, *args, **kwargs)
-            if "--stats" in args:
+            if kwargs.get("config") and "--max-count" in args:
+                self.assertTrue(kwargs["config"].read_bytes().startswith(b"--stats\n"))
                 stats = out.rpartition(b"\0")[2]
                 counts.append(int(stats.split()[0]))
             return code, out, err
@@ -229,9 +230,53 @@ class AgentTests(unittest.TestCase):
                   patch("diditsearch.explain._GLOB_LIMIT", 3000),
                   patch("diditsearch.explain._PROCESS_LIMIT", limit),
                   patch.object(_Ripgrep, "run", ignore_config)):
-                report = self.check("matched", 513, "report_match")
+                report = self.check("matched", 513, "report_match", complete=not expected)
                 self.assertEqual(report["matching_paths"], ["café.go"])
                 self.assertEqual(attempts, expected)
+
+    def test_large_scan_failures_survive_retries(self):
+        self.put("hit.go")
+        self.put("binary.go", "needle\0")
+        run = _Ripgrep.run
+
+        def launch(rg, cwd, *args, config=None):
+            if "--text" not in args and "--fixed-strings" not in args:
+                return run(rg, cwd, *args, config=config)
+            if config and victim.name not in config.read_text(encoding="utf-8"):
+                return run(rg, cwd, *args, config=config)
+            step = next(steps, "ok")
+            if step == "ignore":
+                return run(rg, cwd, *args)
+            if step == "remove":
+                victim.unlink()
+            if step == "directory":
+                victim.unlink()
+                victim.mkdir()
+                self.put(victim / "decoy")
+            if step == "restore":
+                if victim.is_dir():
+                    shutil.rmtree(victim)
+                victim.touch()
+            code, out, err = run(rg, cwd, *args, config=config)
+            return (2 if step == "fail" else code), out, (b"warning" if step == "warn" else err)
+
+        for actions in (("remove", "restore"), ("directory", "ignore", "restore"),
+                        ("warn", "ignore"), ("fail", "restore"), ("ok", "ignore", "directory"),
+                        ("directory",)):
+            steps = iter(actions)
+            victim = self.put(".dir.go/last.go" if actions[0] == "remove" else "last.go", "")
+            threshold = 512 if actions == ("directory",) else 1
+            with (self.subTest(actions=actions), patch("diditsearch.explain._LARGE_TREE", threshold),
+                  patch.object(_Ripgrep, "run", launch)):
+                report = diagnose_search(self.root, "needle", glob="*.go")
+                self.assertFalse(report["coverage_complete"], report)
+                self.assertEqual(report["matching_paths"], ["hit.go"], report)
+                self.assertTrue(all(p["kind"] != "binary" or p["path"] == "binary.go"
+                                    for p in report["skipped_paths"]), report)
+            if victim.is_dir():
+                shutil.rmtree(victim)
+            else:
+                victim.unlink(missing_ok=True)
 
     def test_large_unexpected_literal_name(self):
         self.large_files()
@@ -784,7 +829,7 @@ class AgentTests(unittest.TestCase):
         with patch.object(_Ripgrep, "run", fail_group):
             for phase in ("--files-without-match", "--files-with-matches"):
                 with self.subTest(phase=phase):
-                    result = self.check("matched", 3, "report_match", "inner")
+                    result = self.check("matched", 3, "report_match", "inner", complete=False)
                     self.assertEqual(result["matching_paths"], ["inner/a", "inner/b", "inner/c"])
 
     @unittest.skipIf(os.name == "nt", "Uses POSIX read permissions")
