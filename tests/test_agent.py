@@ -109,6 +109,19 @@ class SharedExcludeTests(unittest.TestCase):
                     self.assertEqual(diagnose_search(self.workspace, "needle", "tree", glob)["matching_files"], 1)
                     self.assertEqual(explain("needle", self.tree, glob)["status"], "matched")
 
+    def test_parent_exception_inside_ignored_checkout(self):
+        (self.workspace / ".git").mkdir()
+        (self.workspace / ".gitignore").write_text("tree/\n")
+        (self.workspace / ".ignore").write_text("!/tree/hit.txt\n")
+        self.exclude.write_text("/hit.txt\n")
+        self.assertEqual(diagnose_search(self.workspace, "needle", "tree")["matching_files"], 1)
+        self.assertEqual(explain("needle", self.tree)["status"], "matched")
+
+    def test_negative_glob_anchored_to_checkout(self):
+        self.exclude.write_text("*.tmp\n")
+        (self.workspace / ".ignore").write_text("*.bak\n")
+        self.assertEqual(explain("needle", self.tree, "!/hit.txt")["files_searched"], 0)
+
     def test_parent_negation_survives(self):
         self.exclude.write_text("other\n")
         (self.workspace / ".ignore").write_text("!hit.txt\n")

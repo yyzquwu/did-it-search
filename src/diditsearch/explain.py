@@ -335,12 +335,16 @@ def _shared_paths(rg, root, outer, target, explicit, glob, shared, use_global, c
         config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
         path = config / "git/ignore"
         if path.is_absolute() and path.is_file():
-            global_file = path
+            global_file = path.resolve(strict=True)
 
-    def walk(base, exclude, default):
+    def options(default):
         flags = ("--no-ignore-parent", "--no-ignore-global")
         if default:
             flags += ("--ignore-file", str(default))
+        return flags
+
+    def walk(base, exclude, default, *extra):
+        flags = options(default) + extra
         return _workspace_walk(rg, base, target, explicit, glob, candidates, flags=flags, shared=exclude)
 
     eligible = walk(root, shared, global_file)
@@ -351,7 +355,16 @@ def _shared_paths(rg, root, outer, target, explicit, glob, shared, use_global, c
         with TemporaryDirectory() as tmp:
             exclude = _rebased_rules(rg, shared, prefix, Path(tmp) / "exclude")
             default = global_file and _rebased_rules(rg, global_file, prefix, Path(tmp) / "global")
-            eligible |= walk(outer, exclude, default)
+            inherited = walk(outer, exclude, default)
+            if not inherited:
+                # An enclosing Git rule can prune the checkout itself. Replay
+                # only names allowed by shared rules and parent ripgrep rules.
+                possible = walk(outer, exclude, default, "--no-ignore-vcs")
+                possible = {p for p in possible if p.is_relative_to(target)}
+                inherited = _nested_inclusions(
+                    rg, outer, root, target, explicit, eligible, None, possible, flags=options(default), shared=exclude
+                )
+            eligible |= inherited
     return {p for p in eligible if p.is_relative_to(target)}
 
 
@@ -402,9 +415,9 @@ def _workspace_walk(rg, root, target, hidden, glob=None, candidates=None, *, fla
     if parts and glob and not glob.startswith("#"):
         prefix = "/" + "/".join(map(_literal_glob, parts)) + "/"
         if glob.startswith("!"):
-            glob = "!" + prefix + ("" if "/" in glob.removesuffix("/") else "**/") + glob[1:]
+            glob = "!" + prefix + ("" if "/" in glob.removesuffix("/") else "**/") + glob[1:].removeprefix("/")
         elif "/" in glob:
-            glob = prefix + glob
+            glob = prefix + glob.removeprefix("/")
     if glob:
         opts = ("--glob", glob, *opts)
 
@@ -424,7 +437,7 @@ def _workspace_walk(rg, root, target, hidden, glob=None, candidates=None, *, fla
         return walk("--ignore-file", str(rules))
 
 
-def _nested_inclusions(rg, outer, root, target, hidden, eligible, glob, possible):
+def _nested_inclusions(rg, outer, root, target, hidden, eligible, glob, possible, *, flags=(), shared=None):
     """Replay ambiguous names when the outer Git walk prunes the entire nested repo."""
     from .evidence_rules import _read_small, _regular, _stat
 
@@ -480,7 +493,7 @@ def _nested_inclusions(rg, outer, root, target, hidden, eligible, glob, possible
                     rg.left -= len(data)
                     (dst / name).parent.mkdir(exist_ok=True)
                     (dst / name).write_bytes(data)
-        found = _workspace_walk(rg, tree, tree / target.relative_to(outer), hidden, glob)
+        found = _workspace_walk(rg, tree, tree / target.relative_to(outer), hidden, glob, flags=flags, shared=shared)
         return missing & {outer / p.relative_to(tree) for p in found}
 
 
