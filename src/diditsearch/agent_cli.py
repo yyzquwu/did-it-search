@@ -80,7 +80,7 @@ async def _serve(root):
         from mcp.server.stdio import stdio_server
         from mcp.types import TextContent, Tool
     except ImportError:
-        raise SystemExit('Install the MCP extra with python -m pip install ".[mcp]" in the checkout.') from None
+        raise SystemExit('Install the MCP extra with python -m pip install "did-it-search[mcp]"') from None
 
     server = Server("did-it-search", version=version("did-it-search"))
     lock = asyncio.Lock()

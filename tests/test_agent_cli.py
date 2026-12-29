@@ -25,6 +25,14 @@ class AgentCliTests(unittest.TestCase):
         (self.root / ".gitignore").write_text("caller.py\n")
         self.scope = ["--root", str(self.root)]
 
+    def test_missing_mcp_extra(self):
+        from unittest.mock import patch
+        from diditsearch.agent_cli import _serve
+
+        with patch.dict(sys.modules, {"mcp.server": None}), self.assertRaises(SystemExit) as error:
+            asyncio.run(_serve(self.root))
+        self.assertEqual(str(error.exception), 'Install the MCP extra with python -m pip install "did-it-search[mcp]"')
+
     def test_json_and_discovery(self):
         def cli(*args, data=b""):
             return subprocess.run([*CMD, *args], input=data, capture_output=True, timeout=60)
