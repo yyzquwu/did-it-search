@@ -1098,6 +1098,13 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                 if compact:
                     rules = []
                     inventory = _inventory(rg, target, suffix, selected, hidden=True, rules=rules)
+                elif len(eligible) >= _LARGE_TREE and glob and not glob.startswith(("!", "#")):
+                    # Include rule names in the existing walk. Only the original
+                    # selection can contribute rule files to the skipped counts.
+                    inventory = _files(rg, target, "--no-ignore", "--hidden", *glob_args,
+                                       "--glob", "{" + ",".join(_RULE_NAMES) + "}")
+                    rules = [p for p in inventory if os.path.normcase(p.name) in _RULE_NAMES]
+                    inventory.difference_update(rules)
                 else:
                     inventory = _files(rg, target, "--no-ignore", "--hidden", *glob_args)
                 all_selected = inventory | selected
