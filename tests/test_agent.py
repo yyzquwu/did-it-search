@@ -1,6 +1,7 @@
 import json
 import os
 import shutil
+import subprocess
 import unittest
 from contextlib import chdir
 from pathlib import Path
@@ -21,6 +22,85 @@ class AgentTests(unittest.TestCase):
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_bytes(data.encode())
         return file
+
+    def test_checkout_with_git_metadata_markers(self):
+        (self.root / ".git").mkdir()
+        self.put("nested/.git", "gitdir: ../.git\n")
+        for checkout in (self.root / "nested", self.root):
+            for name in ("HEAD", "config"):
+                (checkout / name).touch()
+            for name in ("objects", "refs"):
+                (checkout / name).mkdir()
+            hit = self.put(checkout / "src/hit.txt")
+            path = hit.relative_to(self.root)
+            for glob in (None, "*.txt"):
+                with self.subTest(path=path, glob=glob, interface="cli"):
+                    self.assertEqual(explain("needle", hit, glob)["status"], "matched")
+                with self.subTest(path=path, glob=glob, interface="agent"):
+                    result = diagnose_search(self.root, "needle", path, glob)
+                    self.assertEqual(result["matching_paths"], [path.as_posix()])
+
+    @unittest.skipUnless(shutil.which("git"), "Git is unavailable")
+    def test_git_metadata_outside_dot_git(self):
+        admin = self.root / "admin"
+        subprocess.run(["git", "init", "-q", "--separate-git-dir", admin, self.root], check=True)
+        self.put("admin/info/private.txt")
+        self.put("source.txt")
+        for path in (".", "admin", "admin/info/private.txt"):
+            result = diagnose_search(self.root, "needle", path, "*.txt")
+            self.assertEqual(result["matching_paths"], ["source.txt"] if path == "." else [])
+            self.assertEqual(result["skipped_paths"], [])
+        bare = self.root / "archive"
+        subprocess.run(["git", "init", "-q", "--bare", bare], check=True)
+        self.put("archive/private.txt")
+        self.assertEqual(diagnose_search(bare, "needle")["status"], "no_files")
+        self.assertEqual(diagnose_search(self.root, "needle")["files_searched"], 1)
+
+    @unittest.skipUnless(shutil.which("git"), "Git is unavailable")
+    def test_checkout_boundaries_in_worktree_layouts(self):
+        def git(*args):
+            subprocess.run(["git", *args], check=True, capture_output=True, timeout=15)
+
+        for layout in ("bare", "wrapper", "checkout"):
+            with self.subTest(layout=layout):
+                root = self.root / layout
+                admin = {"bare": root, "wrapper": root / ".bare", "checkout": root / ".git"}[layout]
+                if layout == "checkout":
+                    git("init", "-q", root)
+                else:
+                    git("init", "-q", "--bare", admin)
+                if layout == "wrapper":
+                    self.put(root / ".git", "gitdir: .bare\n")
+                parent = root / ".worktrees" if layout == "checkout" else root
+                for branch in ("first", "second"):
+                    tree = parent / branch
+                    git("--git-dir", admin, "worktree", "add", "--orphan", "-b", branch, tree)
+                    self.put(tree / "src/hit.py")
+                    self.put(admin / "worktrees" / branch / "decoy.py")
+                self.put(admin / "modules/sub/decoy.py")
+                for path, count in ((parent, 2), (parent / "first", 1), (parent / "first/src", 1),
+                                    (parent / "first/src/hit.py", 1)):
+                    for glob in (None, "*.py"):
+                        result = diagnose_search(root, "needle", path.relative_to(root), glob)
+                        self.assertEqual(result["matching_files"], count, result)
+                        expected = [(parent / name / "src/hit.py").relative_to(root).as_posix()
+                                    for name in ("first", "second")[:count]]
+                        self.assertEqual(result["matching_paths"], expected)
+                        report = explain("needle", path, glob)
+                        self.assertEqual((report["status"], report["files_searched"]), ("matched", count))
+                self.assertEqual(diagnose_search(parent / "first", "needle")["matching_paths"], ["src/hit.py"])
+                self.assertEqual(diagnose_search(root, "needle")["matching_files"], 0 if layout == "checkout" else 2)
+
+    def test_partial_git_layout_and_nested_checkout_are_source(self):
+        self.put("fixture/HEAD", "sample")
+        self.put("fixture/refs/sample.py")
+        self.put("fixture/objects/sample.py")
+        self.assertEqual(diagnose_search(self.root, "needle")["matching_files"], 2)
+        self.put("fixture/config", "[core]\n\tbare = true\n")
+        (self.root / "fixture/project/.git").mkdir(parents=True)
+        self.put("fixture/project/hit.py")
+        self.put("fixture/project/.git/modules/sub/decoy.py")
+        self.assertEqual(diagnose_search(self.root, "needle")["matching_paths"], ["fixture/project/hit.py"])
 
     def test_invalid_inputs_never_search(self):
         bad = {"pattern": ["", None, 42, "x\0", "\ud800", "p" * 4097],
@@ -168,6 +248,32 @@ class AgentTests(unittest.TestCase):
         for i in range(511):
             self.put(f"{i:03}-{'x' * width}.go", data)
         return self.put("last.go", data)
+
+    def test_large_inventory_and_config_exclude_git_metadata(self):
+        self.large_files()
+        for i in range(9):
+            self.put(f"source/{i}.go", "")
+        self.put("archive/HEAD")
+        self.put("archive/config")
+        self.put("archive/objects/private.go")
+        self.put("archive/refs/.hidden.go")
+        run = _Ripgrep.run
+        configs = []
+
+        def observe(rg, cwd, *args, config=None):
+            if config:
+                configs.append(config.read_bytes())
+            return run(rg, cwd, *args, config=config)
+
+        with patch.object(_Ripgrep, "run", observe):
+            for glob in (None, "*.go"):
+                for result in (explain("needle", self.root, glob), diagnose_search(self.root, "needle", ".", glob)):
+                    self.assertEqual(result["files_searched"], 521)
+                    self.assertTrue(result["coverage_complete"])
+                    self.assertEqual(result["skipped_paths"], [])
+                    self.assertNotEqual(result["status"], "matched")
+        self.assertTrue(configs)
+        self.assertNotIn(b"archive", b"".join(configs))
 
     def test_large_stats_stop_after_first_matching_line(self):
         self.large_files("needle\n" * 20)
@@ -347,7 +453,7 @@ class AgentTests(unittest.TestCase):
         scandir = os.scandir
 
         def unreadable(path):
-            if path == hidden:
+            if str(path) == str(hidden):
                 raise PermissionError
             return scandir(path)
 
