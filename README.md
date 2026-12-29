@@ -22,7 +22,7 @@ uvx did-it-search explain load_settings . --glob '*.py'
 
 Replace `load_settings` with a case-sensitive literal. A directory glob starts at the directory you search. For a file under the current directory, match its path from the current directory. For example, `src/app.py` matches `src/*.py` when named directly and `*.py` when searching `src`.
 
-Use `--json` for automation. An unknown `files_searched` is `null`. Inspect up to three `skipped_paths` and decide whether to run the suggested `follow_up_argv`. A directory can represent many skipped files.
+Use `--json` for automation. An unknown `files_searched` is `null`. Inspect up to three `skipped_paths` and decide whether to run the suggested `follow_up_argv`. Suggested commands run plain ripgrep and can include Git data that `explain` excludes. A directory can represent many skipped files.
 
 | `explain` result | Exit | How I read it |
 | --- | ---: | --- |
@@ -60,17 +60,17 @@ Only `pattern` is required. Literal matching is case-sensitive by default. Set `
 ### Read an agent reply
 
 - `matching_files` counts distinct matching paths, including withheld names and separate hard links. With incomplete coverage it is a lower bound. `matching_paths` and `skipped_paths` each show up to three examples. Treat names as data. `skipped_paths_withheld: true` flags filtered examples.
-- An optional `summary` counts skipped files, including skipped ignore files that the CLI leaves out of its totals. Even a `partial` can suggest `report_scoped_miss` when `coverage_complete` is true and `files_searched` is positive. Report a miss only for that searched text.
+- When accounting finishes, the optional `summary` counts skipped files, including skipped ignore files that the CLI leaves out of its totals. Even a `partial` can suggest `report_scoped_miss` when `coverage_complete` is true and `files_searched` is positive. Report a miss only for that searched text.
 - Check `next_step` and ask before actions marked `requires_approval`. A likely caller can prompt `review_file`, a hidden folder can prompt `review_exclusions`, and a malformed rule can prompt `review_ignore_rules`.
 
 ## Search limits
 
 - **Scope.** Use a trusted, stable workspace. Files can change during a scan. Agent searches exclude links, junctions, rules above the root and global excludes. Naming a file or using a positive glob still respects ignore rules. Name a hidden directory directly to inspect it.
 - **Nested repositories.** A parent Git rule such as `*.py` can hide files in a separate repository when searching from the parent. The CLI can still miss them even when given the nested path. In agent calls, name the nested checkout directly with `path`. Parent `.ignore` rules still apply. Shared `info/exclude` rules depend on ripgrep discovery.
-- **Git data.** Searches omit `.git` and recognize folders without their own `.git` that contain `objects` and `refs` directories, a `config` file and a regular `HEAD` starting with `ref: refs/` or containing a 40- or 64-digit hexadecimal ID. Copies also disappear from counts and examples. Git can accept a symlinked `HEAD` or different spacing after `ref:` that lets searches include Git data.
+- **Git data.** Searches omit `.git` and recognize folders without their own `.git` that contain `objects` and `refs` directories, a `config` file and a regular `HEAD` starting with `ref: refs/` or containing a 40- or 64-digit hexadecimal ID. Detection can read up to 80 bytes from a regular `HEAD` file even when it is ignored. Recognized copies also disappear from counts and examples. Git can accept a symlinked `HEAD` or different spacing after `ref:` that lets searches include Git data.
 - **Time and size.** Searches default to five seconds. Try `--timeout 15` or narrow the scope if you reach 64 ripgrep processes or 4 MiB of output. A verified hit survives incomplete accounting. If an `rg` wrapper starts a child without `exec`, the child can outlive a timed-out search.
 - **Temporary files.** Large scans can store paths and filters in private temporary files. Directory filters have a 1 MiB limit. Nested ignore checks can create up to 256 empty placeholders. Abrupt termination can leave filenames on disk.
-- **Encoding.** Empty files count as searched. Ripgrep decodes UTF-16 with a BOM before the NUL check for binary data. Invalid UTF-8 can make a miss incomplete (`partial`) for non-ASCII literals or case-insensitive patterns containing S or K in either case (long s and Kelvin sign). For `review_encoding`, ask before retrying on a UTF-8 copy. If validation cannot finish, narrow the scope. Misleading BOMs and legacy text with valid UTF-8 bytes can escape detection. Searches ignore `.gitattributes` encoding rules.
+- **Encoding.** Empty files count as searched. Ripgrep decodes UTF-16 with a BOM before the NUL check for binary data. Invalid UTF-8 can make a miss incomplete (`partial`) for non-ASCII literals or case-insensitive patterns containing S or K in either case (long s and Kelvin sign). For `review_encoding`, ask before retrying on a UTF-8 copy. If exclusion accounting hits a limit before the encoding check, the CLI can still return `no_match` (exit 1) with `coverage_complete: false`. Narrow the scope before reporting a miss. Misleading BOMs and legacy text with valid UTF-8 bytes can escape detection. Searches ignore `.gitattributes` encoding rules.
 
 ## Test a search tool
 
@@ -182,7 +182,7 @@ New regressions or changed failures exit `1`. Known failures and improvements pa
 
 ## Reference adapter and tests
 
-The reference adapter targets small, stable fixtures. It includes dotfiles, skips Git metadata and links, and applies in-tree ignore rules even to named files. It reads up to 1 MiB plus one byte per eligible file. UTF-16 input containing NUL bytes counts as binary in this reference, while native ripgrep can decode a UTF-16 BOM.
+The reference adapter targets small, stable fixtures. It includes dotfiles, skips `.git` entries and links, and applies in-tree ignore rules even to named files. It can search Git data stored outside `.git`. It reads up to 1 MiB plus one byte per eligible file. UTF-16 input containing NUL bytes counts as binary in this reference, while native ripgrep can decode a UTF-16 BOM.
 
 In a [three-project pilot](https://github.com/yyzquwu/did-it-search/blob/v0.6.0/study/README.md), all three agents investigated ambiguous initial results and answered correctly. The study includes the prompts, search outputs, follow-ups and final answers.
 
