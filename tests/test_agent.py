@@ -103,6 +103,106 @@ class AgentTests(unittest.TestCase):
         self.assertNotIn("private", json.dumps(result))
         self.assertEqual(result["skipped_paths"][0]["path"], "lib/0.py")
 
+    def large_files(self, data="", width=60):
+        for i in range(511):
+            self.put(f"{i:03}-{'x' * width}.go", data)
+        return self.put("last.go", data)
+
+    def test_large_directory_replacement(self):
+        last = self.large_files()
+        self.put(".ignore", "y\n")
+        run = _Ripgrep.run
+        for child in (True, False):
+            def replace(rg, cwd, *args, **kwargs):
+                if "--text" in args and last.is_file():
+                    last.unlink()
+                    last.mkdir()
+                    if child:
+                        self.put("last.go/y")
+                return run(rg, cwd, *args, **kwargs)
+
+            with self.subTest(child=child), patch.object(_Ripgrep, "run", replace):
+                report = diagnose_search(self.root, "needle")
+                self.assertEqual((report["status"], report["files_searched"], report["matching_paths"]),
+                                 ("partial", 511, []), report)
+            shutil.rmtree(last)
+            last.touch()
+
+    def test_large_unexpected_literal_name(self):
+        self.large_files()
+        run = _Ripgrep.run
+
+        def unexpected(rg, cwd, *args, **kwargs):
+            code, out, err = run(rg, cwd, *args, **kwargs)
+            if "--fixed-strings" in args:
+                return 0, b"./last.go/y\0" + out, err
+            return code, out, err
+
+        with patch.object(_Ripgrep, "run", unexpected):
+            report = self.check("partial", None, "narrow_scope", complete=False)
+            self.assertEqual(report["matching_files"], 0)
+
+    def test_large_failed_check_stays_incomplete(self):
+        last = self.large_files()
+        run = _Ripgrep.run
+        for vanish in (True, False):
+            first = True
+
+            def interrupt(rg, cwd, *args, **kwargs):
+                nonlocal first
+                if first and "--text" in args:
+                    first = False
+                    if vanish:
+                        last.unlink()
+                    code, out, err = run(rg, cwd, *args, **kwargs)
+                    if vanish:
+                        last.touch()
+                    return code, out, err if vanish else b"warning"
+                return run(rg, cwd, *args, **kwargs)
+
+            with self.subTest(vanish=vanish), patch.object(_Ripgrep, "run", interrupt):
+                self.check("partial", None, "narrow_scope", complete=False)
+
+    def test_large_hidden_inventory_is_optional(self):
+        self.large_files()
+        hidden = self.put(".cache/file").parent
+        scandir = os.scandir
+
+        def unreadable(path):
+            if path == hidden:
+                raise PermissionError
+            return scandir(path)
+
+        with self.subTest("unreadable"), patch("os.scandir", unreadable):
+            self.check("no_match", 512, "narrow_scope", complete=False)
+        for i in range(700):
+            self.put(f".cache/{i}-{'x' * 90}")
+        with patch("diditsearch.explain._OUTPUT_LIMIT", 65000):
+            with self.subTest("limit"):
+                self.check("no_match", 512, "narrow_scope", complete=False)
+            self.put(".ignore", "ignored.go\n")
+            self.put("ignored.go")
+            report = self.check("partial", 512, "narrow_scope", complete=False)
+            self.assertEqual(report["skipped_paths"], [dict(path="ignored.go", kind="ignored", is_dir=False)])
+
+    def test_large_unavailable_temp_directory(self):
+        self.large_files().write_text("needle")
+        for error in (FileNotFoundError, PermissionError):
+            with self.subTest(error=error), patch("diditsearch.explain.TemporaryDirectory", side_effect=error):
+                self.check("matched", 512, "report_match")
+
+    def test_large_output_preserves_complete_hits(self):
+        self.large_files("needle", width=100)
+        with patch("diditsearch.explain._OUTPUT_LIMIT", 105000):
+            with self.subTest("agent"):
+                report = self.check("matched", None, "report_match", complete=False)
+                self.assertGreater(report["matching_files"], 0)
+                self.assertLess(report["matching_files"], 512)
+                self.assertTrue(all((self.root / name).is_file() for name in report["matching_paths"]))
+            with self.subTest("cli"):
+                report = explain("needle", self.root)
+                self.assertEqual((report["status"], report["coverage_complete"]), ("matched", False), report)
+
     def test_large_root_search_with_bounded_processes_and_output(self):
         for i in range(800):
             self.put(f"src/{i:04}-{'x' * 60}.go", "other")
