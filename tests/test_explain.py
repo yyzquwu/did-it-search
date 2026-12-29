@@ -208,6 +208,28 @@ class ExplainTests(unittest.TestCase):
         self.check("matched", 1, path="child")
         self.check("matched", 1, path="child/main.py")
 
+    def test_git_ignores_stop_at_each_checkout(self):
+        (self.root / ".git").mkdir()
+        self.put(".gitignore", b"*.py\n")
+        self.put("plain/hit.py", b"needle")
+        self.put("pkg/src/hit.py", b"needle")
+        (self.root / "pkg/.git").mkdir()
+        self.put("pkg/.gitignore", b"blocked.py\n*.js\n")
+        self.put("pkg/src/blocked.py", b"needle")
+        self.put("pkg/sub/.git", b"gitdir: ../.git/modules/sub\n")
+        self.put("pkg/sub/src/hit.js", b"needle")
+
+        for path, count in ((".", 2), ("pkg", 2), ("pkg/src", 1), ("pkg/src/hit.py", 1),
+                            ("pkg/sub", 1), ("pkg/sub/src", 1), ("plain", 0)):
+            status = "matched" if count else "partial"
+            with self.subTest(path=path, interface="cli"):
+                self.check(status, count, path=path)
+            with self.subTest(path=path, interface="agent"):
+                result = diagnose_search(self.root, "needle", path)
+                self.assertEqual((result["status"], result["files_searched"]), (status, count))
+                self.assertNotIn("pkg/src/blocked.py", result["matching_paths"])
+                self.assertNotIn("plain/hit.py", result["matching_paths"])
+
     def test_explicit_and_reincluded_hidden_directories(self):
         self.put(".github/workflows/ci.yml", b"needle\n")
         self.check("matched", 1, path=".github/workflows")

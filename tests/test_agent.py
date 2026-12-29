@@ -70,6 +70,7 @@ class AgentTests(unittest.TestCase):
                     git("init", "-q", "--separate-git-dir", admin, root)
                 elif layout == "checkout":
                     git("init", "-q", root)
+                    self.put(root / ".gitignore", "*.py\n")
                 else:
                     git("init", "-q", "--bare", admin)
                 if layout == "wrapper":

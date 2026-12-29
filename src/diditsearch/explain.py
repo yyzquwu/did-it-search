@@ -355,10 +355,16 @@ def _hidden(path):
     return path.name.startswith(".") or (os.name == "nt" and path.stat().st_file_attributes & stat.FILE_ATTRIBUTE_HIDDEN)
 
 
+def _git_options(root):
+    # --no-require-git also lets parent Git rules cross checkout boundaries.
+    # Only use it for loose trees where ripgrep would skip .gitignore entirely.
+    return () if (root / ".git").exists() else ("--no-require-git",)
+
+
 def _workspace_walk(rg, root, target, hidden, glob=None, candidates=None):
     """Read parent rules within the workspace, including explicit re-inclusions."""
     parts = target.relative_to(root).parts
-    opts = ("--no-require-git",)
+    opts = _git_options(root)
     if hidden:
         # A positive glob overrides ignore rules. Keep this eligibility check independent.
         return _files(rg, root, "--hidden", *opts, *_prune(parts))
@@ -855,7 +861,7 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         if not directory:
             scope = _selected(rg, target, False, glob, workspace)
         elif workspace is None:
-            scope = _files(rg, target, "--no-require-git", *glob_args)
+            scope = _files(rg, target, *_git_options(root), *glob_args)
         elif explicit:
             # A quiet name-only probe can prove a glob empty without printing
             # every unrelated filename. Include hidden and ignored candidates.
@@ -883,7 +889,7 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         elif scope and (explicit or root != target):
             # A positive glob or an explicit target can override an ignore. Require
             # membership in an independent ignore-aware walk before reading file contents.
-            allowed = _files(rg, root, "--no-require-git", "--hidden",
+            allowed = _files(rg, root, *_git_options(root), "--hidden",
                              *_prune(target.relative_to(root).parts))
             eligible = scope & allowed
         else:
