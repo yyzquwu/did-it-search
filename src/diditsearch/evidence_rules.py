@@ -8,8 +8,6 @@ from itertools import islice
 from pathlib import Path
 from tempfile import TemporaryFile
 
-from ._process import stop_tree
-
 _MAX_SAMPLES = 16
 _MAX_DEPTH = 48
 _MAX_PATH = 4096
@@ -164,14 +162,8 @@ def _check_ignore(git, names, root, remaining):
     with TemporaryFile() as stdin, TemporaryFile() as stdout, TemporaryFile() as stderr:
         stdin.write(b"\0".join(names) + b"\0")
         stdin.seek(0)
-        timeout = remaining()
-        with subprocess.Popen(cmd, cwd=root, env=env, stdin=stdin, stdout=stdout, stderr=stderr,
-                              start_new_session=os.name != "nt") as result:
-            try:
-                result.wait(timeout=timeout)
-            except BaseException:
-                stop_tree(result)
-                raise
+        result = subprocess.run(cmd, cwd=root, env=env, stdin=stdin, stdout=stdout, stderr=stderr,
+                                timeout=remaining())
         stderr.seek(0)
         if result.returncode != 0 or stderr.read(1):
             return b""

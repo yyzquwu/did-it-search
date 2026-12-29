@@ -14,8 +14,6 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 from typing import Literal, TypedDict
 
-from ._process import stop_tree
-
 _OUTPUT_LIMIT = 4 * 1024 * 1024
 _PROCESS_LIMIT = 64
 _ARG_LIMIT = 24_000
@@ -159,15 +157,23 @@ class _Ripgrep:
         self.runs -= 1
         out, err = bytearray(), bytearray()
         with subprocess.Popen((*command, *args), cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              start_new_session=os.name != "nt") as proc:
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
             finished = SimpleQueue()
+
+            def wait(operation):
+                # Both queue and OS waits have platform-specific upper bounds.
+                # For very long searches, recheck the deadline one day at a time.
+                while True:
+                    try:
+                        return operation(timeout=min(self.remaining(), 86400))
+                    except (Empty, subprocess.TimeoutExpired):
+                        continue
 
             def read(pipe, dst, limit):
                 try:
                     with pipe:
                         dst.extend(pipe.read(limit + 1))
-                except OSError as exc:
+                except BaseException as exc:
                     finished.put(exc)
                 else:
                     finished.put(None)
@@ -175,24 +181,25 @@ class _Ripgrep:
             try:
                 # Readers own their pipes. If tree cleanup fails, closing a
                 # busy buffered stream in Popen.__exit__ would block again.
-                Thread(target=read, args=(proc.stdout, out, self.left), daemon=True).start()
-                proc.stdout = None
-                Thread(target=read, args=(proc.stderr, err, min(8192, self.left)), daemon=True).start()
-                proc.stderr = None
+                stdout, stderr = proc.stdout, proc.stderr
+                proc.stdout = proc.stderr = None
+                Thread(target=read, args=(stdout, out, self.left), daemon=True).start()
+                Thread(target=read, args=(stderr, err, min(8192, self.left)), daemon=True).start()
                 # React to either pipe without waiting for the other to close.
                 for _ in range(2):
-                    error = finished.get(timeout=self.remaining())
-                    if error:
+                    error = wait(finished.get)
+                    if error is not None:
                         raise error
                     if len(out) + len(err) > self.left or len(err) > 8192:
                         break
                 else:
-                    proc.wait(timeout=self.remaining())
-            except (Empty, subprocess.TimeoutExpired) as exc:
-                raise _Limit("Search exceeded its time limit.") from exc
+                    wait(proc.wait)
             finally:
-                if proc.returncode is None:
-                    stop_tree(proc)
+                if proc.poll() is None:
+                    if os.name == "nt":
+                        from .runner import _kill_windows_tree
+                        _kill_windows_tree(proc)
+                    proc.kill()
             self.left -= len(out) + len(err)
             if self.left < 0 or len(err) > 8192:
                 raise _Limit("Search exceeded its ripgrep output limit.")

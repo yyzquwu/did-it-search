@@ -3,12 +3,12 @@
 import json
 import math
 import os
+import signal
 import subprocess
 import time
+from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryFile
-
-from ._process import stop_tree
 
 if os.name == "nt":
     import _winapi
@@ -80,6 +80,15 @@ def _fields(result, error):
     return status, detail, sorted(set(skipped)), evidence
 
 
+def _kill_windows_tree(process):
+    # Discover descendants before killing a venv launcher or Chocolatey shim.
+    with suppress(KeyError, OSError, subprocess.TimeoutExpired):
+        kill = Path(os.environ["SystemRoot"], "System32", "taskkill.exe")
+        subprocess.run([str(kill), "/PID", str(process.pid), "/T", "/F"],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=3)
+
+
 def _wait_for_cwd_release(root):
     # Windows can retain a child's CWD lock briefly after the launcher exits.
     deadline = time.monotonic() + 1
@@ -114,7 +123,15 @@ def _adapter_result(case, argv, timeout, env):
                 try:
                     process.wait(timeout=timeout)
                 except subprocess.TimeoutExpired as exc:
-                    stop_tree(process)
+                    if os.name == "nt":
+                        _kill_windows_tree(process)
+                    else:
+                        try:
+                            os.killpg(process.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                    process.kill()
+                    process.wait()
                     if os.name == "nt":
                         _wait_for_cwd_release(case.root)
                     raise _AdapterError(f"Adapter timeout after {timeout:g}s{_diagnostic(stderr)}") from exc
