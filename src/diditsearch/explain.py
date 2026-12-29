@@ -54,6 +54,8 @@ class _Matches:
     def __init__(self):
         self.ignore_parse_error = False
         self.bad_shared = False
+        self.limit = None
+        self.skipped_counts = {}
         self.count = 0
         self.paths = []
 
@@ -67,7 +69,11 @@ class _Incomplete(Exception):
     pass
 
 
-class _FilterLimit(_Incomplete):
+class _Limit(_Incomplete):
+    """Fixed, path-free budget messages safe for the agent reply."""
+
+
+class _FilterLimit(_Limit):
     pass
 
 
@@ -79,6 +85,8 @@ def _record_incomplete(matches, exc):
     # Keep confirmed rule failures even if a later search phase hits a limit.
     if matches is not None and isinstance(exc, _IgnoreParseError):
         matches.ignore_parse_error = True
+    if matches is not None and isinstance(exc, _Limit):
+        matches.limit = str(exc)
 
 
 # rg reports malformed rules as warnings on an otherwise successful listing.
@@ -131,7 +139,7 @@ class _Ripgrep:
     def remaining(self):
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
-            raise _Incomplete("Search exceeded its time limit.")
+            raise _Limit("Search exceeded its time limit.")
         return remaining
 
     def _long_listing(self, cwd, args):
@@ -154,14 +162,14 @@ class _Ripgrep:
     def run(self, cwd, *args, config=None):
         self.remaining()
         if not self.runs:
-            raise _Incomplete("Search exceeded its ripgrep process limit.")
+            raise _Limit("Search exceeded its ripgrep process limit.")
         size = _arg_size((*self.command, *args))
         if size > _ARG_LIMIT:
             if config is None and args[:2] == _LIST and "--glob" in args:
                 if size > _GLOB_LIMIT:
                     raise _FilterLimit("Search scope exceeded the command-line size limit.")
                 return self._long_listing(cwd, args)
-            raise _Incomplete("Search scope exceeded the command-line size limit.")
+            raise _Limit("Search scope exceeded the command-line size limit.")
         command, env = self.command, None
         if config is not None:
             command = tuple(arg for arg in command if arg != "--no-config")
@@ -182,7 +190,7 @@ class _Ripgrep:
                     reader.start()
                 proc.wait(timeout=self.remaining())
             except subprocess.TimeoutExpired as exc:
-                raise _Incomplete("Search exceeded its time limit.") from exc
+                raise _Limit("Search exceeded its time limit.") from exc
             finally:
                 if proc.poll() is None:
                     proc.kill()
@@ -191,7 +199,7 @@ class _Ripgrep:
                         reader.join()
             self.left -= len(out) + len(err)
             if self.left < 0 or len(err) > 8192:
-                raise _Incomplete("Search exceeded its ripgrep output limit.")
+                raise _Limit("Search exceeded its ripgrep output limit.")
             return proc.returncode, out, err
 
 
@@ -362,7 +370,7 @@ def _nested_inclusions(rg, outer, root, target, hidden, eligible, glob, possible
     if not missing:
         return set()
     if len(missing) > _NESTED_LIMIT:
-        raise _Incomplete("Too many ambiguous nested paths.")
+        raise _Limit("Too many ambiguous nested paths.")
     # Ripgrep must combine ancestor .ignore rules with *only* the inner Git rules.
     # Recreate just that hierarchy using empty files and bounded, regular rule files.
     with TemporaryDirectory() as tmp:
@@ -397,7 +405,7 @@ def _nested_inclusions(rg, outer, root, target, hidden, eligible, glob, possible
                         continue
                     data = _read_small(path, info)
                     if data is None or len(data) > rg.left:
-                        raise _Incomplete("Cannot verify nested ignore rules within the search budget.")
+                        raise _Limit("Cannot verify nested ignore rules within the search budget.")
                     rg.left -= len(data)
                     (dst / name).parent.mkdir(exist_ok=True)
                     (dst / name).write_bytes(data)
@@ -509,7 +517,7 @@ def _batches(files, base, limit):
         name = "." + os.sep + os.fspath(path.relative_to(base))
         size = _arg_size((name,)) + 1
         if size > limit:
-            raise _Incomplete("A search path exceeded the command-line size limit.")
+            raise _Limit("A search path exceeded the command-line size limit.")
         if used + size > limit:
             yield batch
             batch, used = [], 0
@@ -787,8 +795,8 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                         rg.remaining()
                         try:
                             verified = _restricted(rg, outer, path, {path}, *flags)
-                        except _FilterLimit:
-                            filter_reason = reason
+                        except _FilterLimit as exc:
+                            filter_reason = exc if matches is not None else reason
                             continue
                         if not verified:
                             if path.is_file():
@@ -810,7 +818,7 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                     files.intersection_update(_restricted(rg, outer, target, files, *flags))
                 except _FilterLimit as exc:
                     used_fallback = True
-                    fallback(files, flags, str(exc))
+                    fallback(files, flags, exc)
                     return
             yield from _batches(files, base, limit)
 
@@ -837,7 +845,7 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         if incomplete:
             raise _Incomplete("Ripgrep could not read or search all eligible files.")
         if filter_reason:
-            raise _Incomplete(filter_reason)
+            raise filter_reason
         count = searched
         # Count excluded names after searching so a large ignored tree cannot hide a verified hit.
         selected = scope | _selected(rg, target, directory, glob) if directory else scope
@@ -886,6 +894,10 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
     except (ValueError, TypeError) as exc:
         return _result("error", str(exc), skipped_paths=examples)
 
+    if matches is not None and not extra_detail:
+        # The inventory includes eligible files and rule files omitted from examples.
+        inventory = all_selected if directory else selected
+        matches.skipped_counts = {"hidden or ignored": len(inventory) - len(eligible), "binary": binary}
     if workspace is None and not extra_detail and any(item["kind"] == "ignored" for item in examples):
         try:
             _attribute(rg, root, base, examples)
