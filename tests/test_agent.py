@@ -395,6 +395,56 @@ class AgentTests(unittest.TestCase):
         hit = self.check("matched", 1, "report_match", pattern=r"actual\s+text")
         self.assertNotIn("literal", hit["summary"])
 
+    def test_outside_path_preserves_scope_and_local_hints(self):
+        self.put("docs/read.py", "other")
+        self.put("packages/sub/main.py")
+        miss = self.check("no_match", 1, "review_path", "docs", "*.py")
+        self.assertEqual(miss["matching_paths"], [])
+        self.assertEqual(miss["matching_files"], 0)
+        self.assertIn("Match found outside this path.", miss["summary"])
+        self.assertEqual(miss["next_step"], dict(action="review_path", path="packages", glob="*.py",
+                                                 requires_approval=True))
+        self.check("matched", 1, "report_match", "packages", "*.py")
+        self.put("docs/read.txt")
+        self.check("no_match", 1, "review_glob", "docs", "*.py")
+        self.put("docs/read.py", "Needle")
+        self.check("no_match", 1, "retry_ignore_case", "docs", "*.py")
+
+    def test_outside_path_requires_workspace_text_hit(self):
+        self.put("docs/read.py", "other")
+        self.put("pkg/.git/HEAD", "ref: refs/heads/main")
+        self.put(".ignore", "pkg/skip.py\n")
+        for name in ("pkg/skip.py", ".cache/file.py", "other.txt", "pkg/.git/data.py"):
+            self.put(name)
+        self.put("data.py", "needle\0")
+        self.check("no_match", 1, "report_scoped_miss", "docs", "*.py")
+        self.put("pkg/lib.py", "Needle")
+        self.check("no_match", 1, "report_scoped_miss", "docs", "*.py")
+        self.check("no_match", 1, "review_path", "docs", "*.py", ignore_case=True)
+
+    @unittest.skipIf(os.name == "nt", "Requires a colon in a directory name")
+    def test_outside_path_withholds_unsafe_folder(self):
+        self.put("docs/read", "other")
+        self.put("unsafe:name/src")
+        miss = self.check("no_match", 1, "review_path", "docs")
+        self.assertEqual(miss["next_step"]["path"], ".")
+        self.assertNotIn("unsafe", json.dumps(miss))
+
+    def test_glob_probe_reuses_listing_larger_than_output_budget(self):
+        self.put("one.kt", "other")
+        for i in range(1100):
+            self.put("x" * 115 + str(i) + ".java")
+        self.check("no_match", 1, "review_glob", glob="*.kt")
+
+    def test_optional_limits_preserve_scoped_miss(self):
+        self.put("docs/read.py", "other")
+        self.put("docs/data.txt")
+        self.put("pkg/file.py")
+        with patch("diditsearch.explain._PROBE_SECONDS", 0):
+            miss = self.check("no_match", 1, "report_scoped_miss", "docs", "*.py")
+        self.assertIn("Check without the glob incomplete.", miss["summary"])
+        self.assertIn("Check outside this path incomplete.", miss["summary"])
+
     def test_glob_hint_checks_only_visible_text_in_same_directory(self):
         self.put("src/main.cpp", "other")
         self.put("src/.hidden.c")
@@ -872,7 +922,9 @@ class AgentTests(unittest.TestCase):
             for glob in (None, "!*.txt"):
                 result = self.check("matched", 2, "report_match", "src", glob, pattern=literal)
                 self.assertEqual(result["matching_paths"], ["src/" + name])
-        self.check("no_match", 2, "report_scoped_miss", "src", pattern="decoy")
+        miss = self.check("no_match", 2, "review_path", "src", pattern="decoy")
+        self.assertEqual(miss["matching_paths"], [])
+        self.assertEqual(miss["next_step"]["path"], "other")
         result = self.check("no_match", 1, "report_scoped_miss", "src", "!*.py")
         self.assertEqual(result["matching_paths"], [])
 
@@ -1292,7 +1344,10 @@ class AgentTests(unittest.TestCase):
             result = diagnose_search(self.root, "é", "inner")
         self.assertTrue(result["coverage_complete"])
         first_probe = next(i for i, args in enumerate(calls) if "--ignore-case" in args)
-        self.assertTrue(all("--quiet" in args and "--ignore-case" in args for args in calls[first_probe:]))
+        # Only the final workspace listing follows the quiet case probes.
+        self.assertIn("--files", calls[-1])
+        self.assertGreater(len(calls) - 1, first_probe)
+        self.assertTrue(all("--quiet" in args and "--ignore-case" in args for args in calls[first_probe:-1]))
         exact = calls[:first_probe]
         self.assertGreater(sum("--fixed-strings" in args for args in exact), 1)
         self.assertEqual([args for args in exact if "--invert-match" in args], [exact[-1]])
@@ -1593,6 +1648,9 @@ class AgentTests(unittest.TestCase):
             _winapi.CreateJunction(str(outside), str(link))
         else:
             link.symlink_to(outside, target_is_directory=True)
+        doc = self.put("docs/file", "other")
+        self.check("no_match", 1, "report_scoped_miss", "docs")
+        doc.unlink()
         for root, path in [(self.root, "link/secret"), (self.root, "link"), (link, ".")]:
             with self.assertRaises(ValueError):
                 diagnose_search(root, "needle", path)

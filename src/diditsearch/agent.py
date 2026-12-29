@@ -4,7 +4,7 @@ import os
 import re
 from pathlib import PurePath
 
-from .explain import _explain, _INVALID_UTF8, _Matches, _path, _rg_path
+from .explain import _explain, _Incomplete, _INVALID_UTF8, _Matches, _path, _rg_path
 
 
 def _relative(name):
@@ -158,7 +158,25 @@ def diagnose_search(root, pattern, path=".", glob=None, *, timeout=5.0, ignore_c
         "matching_files": matches.count, "matching_paths": [p for p in hits if len(p) <= 1024 and _relative(p)],
         "next_step": _next(report, rel.as_posix(), glob, skipped, matches, pattern),
     }
-    if summary := _summary(report, matches, pattern):
+    summary = _summary(report, matches, pattern)
+    if (result["next_step"]["action"] in {"report_scoped_miss", "review_scope"}
+            and not _REGEX_SYNTAX.search(pattern)):
+        if matches.glob_incomplete:
+            summary += " Check without the glob incomplete."
+        if matches.probe_path:
+            try:
+                folder = matches.probe_path()
+            except (_Incomplete, OSError, ValueError):
+                summary += " Check outside this path incomplete."
+            else:
+                if folder is not None:
+                    name = folder.as_posix()
+                    # A directory glob changes meaning if rebased on the matching folder.
+                    if len(name) > 1024 or "\\" in name or not _relative(name) or glob and "/" in glob:
+                        name = "."
+                    summary += " Match found outside this path."
+                    result["next_step"] = dict(action="review_path", path=name, glob=glob, requires_approval=True)
+    if summary:
         result["summary"] = summary
     if len(skipped) < len(report["skipped_paths"]):
         result["skipped_paths_withheld"] = True

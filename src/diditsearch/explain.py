@@ -9,6 +9,7 @@ import sys
 import time
 from contextlib import ExitStack
 from contextvars import ContextVar
+from functools import partial
 from heapq import nsmallest
 from itertools import chain, groupby, islice
 from pathlib import Path
@@ -63,6 +64,8 @@ class _Matches:
     def __init__(self):
         self.case_hit = False
         self.glob_hit = False
+        self.glob_incomplete = False
+        self.probe_path = None
         self.ignore_parse_error = False
         self.ripgrep_error = None
         self.encoding_note = None
@@ -748,32 +751,79 @@ def _classify(rg, base, batch, use_config):
 def _hit_without_glob(rg, root, outer, target, eligible, literal, limit, listing):
     # Bound path decoding and sorting between deadline checks.
     rg.left = min(rg.left, 128 * 1024)
-    # The original ignore-aware walk included hidden names. Reuse it only
-    # when --hidden made no difference, including on the way to the target.
+    # Reuse the ignore-aware listing in bounded chunks. A hidden name
+    # might be explicitly re-included, so only a normal walk can rule it out.
     if listing is not None:
-        for path in listing | (_parents(root, listing) - {root}):
-            rg.remaining()
-            if _hidden(path):
-                listing = None
-                break
-    visible = listing
-    if visible is None:
-        visible, incomplete = _workspace_paths(rg, root, outer, target, False)
-        if incomplete:
+        hidden = set()
+        names = iter(listing)
+        while chunk := list(islice(names, 1024)):
+            visible = set()
+            for path in chunk:
+                rg.remaining()
+                if path in eligible:
+                    continue
+                parent = path
+                while parent != root and not _hidden(parent):
+                    parent = parent.parent
+                if parent == root:
+                    visible.add(path)
+                else:
+                    hidden.add(path)
+            if _first_hit(rg, target, visible, literal, limit, by_folder=False):
+                return True
+        if not hidden:
             return False
+    visible, incomplete = _workspace_paths(rg, root, outer, target, False)
+    if incomplete:
+        raise _Incomplete("Incomplete glob check.")
+    if listing is not None:
+        visible.intersection_update(hidden)
     visible.difference_update(eligible)
     if outer is not None:
         visible = _restricted(rg, outer, target, visible, "--hidden", "--no-ignore-vcs")
-    for batch in _batches(visible, target, limit):
-        paths, _, clean = _classify(rg, target, batch, False)
-        if not clean:
-            return False
-        if paths:
-            code, _, err = _run_scan(rg, target, ("--quiet", *literal), paths, False)
+    return _first_hit(rg, target, visible, literal, limit, by_folder=False) is not None
+
+
+def _top_folder(name):
+    # Search each sibling tree in one process, even with many nested folders.
+    parts = Path(name).parts
+    return parts[0] if len(parts) > 1 else "."
+
+
+def _first_hit(rg, base, files, literal, limit, *, by_folder):
+    for batch in _batches(files, base, limit):
+        paths, _, clean = _classify(rg, base, batch, False)
+        if not clean or rg.scan_incomplete:
+            raise _Incomplete("Incomplete binary check.")
+        if not paths:
+            continue
+        # A quiet scan reports no names. Group by folder only when a retry needs one.
+        groups = groupby(paths, _top_folder) if by_folder else [(".", paths)]
+        for folder, names in groups:
+            code, _, err = _run_scan(rg, base, ("--quiet", *literal), names, False)
             rg.remaining()
-            if err or code != 1:
-                return code == 0 and not err
-    return False
+            if err or code not in (0, 1):
+                raise _Incomplete("Incomplete literal check.")
+            if code == 0:
+                return Path(folder)
+    return None
+
+
+def _hit_outside_path(rg, workspace, target, glob, literal, limit):
+    rg.remaining()
+    # An empty initial scope may have left the Git metadata cache cold.
+    if workspace != workspace.parent:
+        rg.metadata.setdefault(str(workspace.parent), False)
+    rg.left = min(rg.left, 128 * 1024)
+    positive = bool(glob and not glob.startswith(("!", "#")))
+    files, _ = _workspace_paths(rg, workspace, None, workspace, positive, glob)
+    files = {p for p in files if not p.is_relative_to(target)}
+    if positive:
+        files, pending = _positive_files(rg, workspace, files, glob)
+        if pending:
+            recovered, _ = _workspace_paths(rg, workspace, None, workspace, False, glob, pending)
+            files.update(recovered & pending)
+    return _first_hit(rg, workspace, files, literal, limit, by_folder=True)
 
 
 def _inventory(rg, target, suffix, known, *, hidden=False):
@@ -995,7 +1045,7 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                 eligible &= scope
             else:
                 if explicit:
-                    if outer is None and len(eligible) <= 1024:
+                    if outer is None:
                         listing = eligible
                     eligible, pending = _positive_files(rg, target, eligible, glob)
                 scope |= eligible
@@ -1246,7 +1296,11 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
             _attribute(rg, root, base, examples)
         except (_Incomplete, OSError):
             pass  # Optional provenance can run out of time after exclusions are accounted for.
+    if matches is not None and workspace is not None and target != workspace and not matched and not extra_detail:
+        # Defer the walk until the agent has checked for higher priority hints.
+        matches.probe_path = partial(_hit_outside_path, rg, workspace, target, glob, literal, limit)
     if not selected:
+        rg.deadline = min(rg.deadline, time.monotonic() + _PROBE_SECONDS)
         detail = "No files were selected by the requested scope." + _skip_note(ignored, hidden, binary)
         return _result("no_files", detail + extra_detail, 0, skipped_paths=examples, coverage_complete=not extra_detail)
 
@@ -1270,11 +1324,10 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
             extra_detail = " " + encoding_note
             if matches is not None:
                 matches.encoding_note = encoding_note
-    # Preserve explicit directory restrictions and exclusions. Try the
-    # original scope first and share one deadline across both optional checks.
+    # Try the original scope first and share one deadline across optional checks.
     probe_glob = (matches is not None and directory and searched and explicit
                   and "/" not in glob and "\\" not in glob and glob != "*")
-    if (case_batches or probe_glob) and not matched and not extra_detail:
+    if matches is not None and not matched and not extra_detail:
         rg.deadline = min(rg.deadline, time.monotonic() + _PROBE_SECONDS)
         try:
             for paths, config in case_batches:
@@ -1289,7 +1342,7 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
             if probe_glob and not matches.case_hit:
                 matches.glob_hit = _hit_without_glob(rg, root, outer, target, eligible, literal, limit, listing)
         except (_Incomplete, _ConfigUnavailable, OSError, ValueError):
-            pass
+            matches.glob_incomplete = bool(probe_glob)
     status = "matched" if matched else "partial" if ignored or binary or encoding_note else "no_match"
     return _result(status, detail + _skip_note(ignored, hidden, binary) + extra_detail, searched,
                    skipped_paths=examples, coverage_complete=not extra_detail)
