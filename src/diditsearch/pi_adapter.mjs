@@ -96,7 +96,9 @@ function normalize(raw) {
     throw new Error(detail);
   }
   if (detail === 'No matches found') return { status: 'no_match', detail, raw };
-  if (!/^No matches found[ \t]*$/m.test(detail) && /^.+:[1-9]\d*: /m.test(detail)) {
+  const lines = detail.split('\n');
+  if (!lines.some(line => /^No matches found[ \r]*$/.test(line))
+      && lines.some(line => /^.+:[1-9]\d*: /.test(line))) {
     return { status: 'matched', detail, raw };
   }
   throw new Error(`Unrecognized Pi grep output: ${detail}`);

@@ -105,6 +105,7 @@ class PiAdapterTests(unittest.TestCase):
             "No matches found\nwarning:1: diagnostics",
             "file:1: hello\r\nNo matches found\r\n",
             "file:1: hello\nNo matches found ",
+            "file:1: hello\nNo matches found \r \r",
             "No matches found\rfile:1: hello",
         ):
             with self.subTest(detail=detail):
@@ -119,6 +120,8 @@ class PiAdapterTests(unittest.TestCase):
             "release-1- candidate/app.js:1: hello",
             "file:1: No matches found\r\n",
             "file:1: No matches found ",
+            "a.txt:1: needleNo matches found",  # Pi 1.5.0 strips embedded CR.
+            "a.txt:1: needle\rNo matches found",  # Pi 1.5.1 preserves it.
             "file-1- before\nfile:2: hello... [truncated]\nfile-3- after\n\n"
             "[100 matches limit reached. Use limit=200 for more, or refine pattern. "
             "50.0KB limit reached. Some lines truncated to 500 chars. Use read tool to see full lines]",
