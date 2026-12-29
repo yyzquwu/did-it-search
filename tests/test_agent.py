@@ -60,14 +60,75 @@ class AgentTests(unittest.TestCase):
             self.skipTest("ripgrep is unavailable")
         opts.setdefault("timeout", 20)
         result = diagnose_search(self.root, pattern, path, glob, **opts)
-        self.assertEqual(set(result), {"schema_version", "status", "coverage_complete", "files_searched",
-                                       "matching_files", "matching_paths", "skipped_paths", "next_step"})
+        if complete or status == "matched" or "summary" in result:
+            self.assertIsInstance(result["summary"], str)
+        self.assertEqual(set(result) - {"summary"}, {
+            "schema_version", "status", "coverage_complete", "files_searched",
+            "matching_files", "matching_paths", "skipped_paths", "next_step",
+        })
         self.assertEqual((result["schema_version"], result["status"], result["files_searched"],
                           result["coverage_complete"], result["next_step"]["action"]),
                          (1, status, count, complete, action), result)
         self.assertEqual(json.loads(json.dumps(result)), result)
         self.assertNotIn(self.root.as_posix(), json.dumps(result).replace("\\\\", "/"))
         return result
+
+    def test_finished_miss_counts_files_not_examples(self):
+        self.put("main.py", "other")
+        self.put(".editorconfig")
+        self.put(".gitignore", "generated/\n")
+        for i in range(5):
+            self.put(f"generated/{i}.py")
+            self.put(f"{i}.bin", "\0needle")
+        result = diagnose_search(self.root, "needle")
+        self.assertEqual(result["next_step"], {"action": "report_scoped_miss"})
+        self.assertEqual(result["summary"], "No match in the 1 text file searched. "
+                         "Skipped 7 hidden or ignored files, 5 binary files.")
+
+    def test_outer_exclusion_counts_locally_reincluded_rules_once(self):
+        self.put(".gitignore", "src/\n")
+        self.put("src/.ignore", "!.other\n!.gitignore\n")
+        self.put("src/.gitignore", "# rule\n")
+        self.put("src/.other", "")
+        self.put("src/public", "")
+        result = self.check("partial", 0, "review_exclusions", "src", pattern="TOKEN")
+        self.assertEqual(result["summary"], "No text files searched. Skipped 4 hidden or ignored files.")
+
+    def test_hidden_rules_count_only_when_skipped(self):
+        for name in (".gitignore", ".ignore", ".rgignore"):
+            self.put(name, "# rule")
+        self.put("a.py", "other")
+        self.put("b.py", "other")
+        result = diagnose_search(self.root, "needle")
+        self.assertEqual(result["summary"], "No match in the 2 text files searched. Skipped 3 hidden or ignored files.")
+        self.assertEqual(result["skipped_paths"], [])
+        self.assertNotIn("hidden", explain("needle", self.root)["detail"])
+        self.assertEqual(diagnose_search(self.root, "needle", glob="*.py")["summary"],
+                         "No match in the 2 text files searched.")
+
+    def test_targeted_review_only(self):
+        self.put(".github/workflows/test.yml")
+        result = diagnose_search(self.root, "needle", glob="*.yml")
+        self.assertEqual(result["next_step"], dict(action="review_exclusions", path=".github",
+                                                   requires_approval=True))
+        self.assertIn("No text files searched.", result["summary"])
+        self.put(".editorconfig")
+        self.put(".needle.py")
+        self.assertEqual(diagnose_search(self.root, "needle")["next_step"]["path"], ".needle.py")
+        self.put(".gitignore", "image.png\n")
+        self.put("image.png")
+        self.assertNotIn("path", diagnose_search(self.root, "needle", glob="*.png")["next_step"])
+
+    def test_interrupted_summary(self):
+        self.put("file")
+        for limit, reason in [("_PROCESS_LIMIT", "process limit"), ("_OUTPUT_LIMIT", "output limit")]:
+            with patch("diditsearch.explain." + limit, 1):
+                self.assertIn(reason, diagnose_search(self.root, "needle")["summary"])
+        self.assertIn("time limit", diagnose_search(self.root, "needle", timeout=1e-10)["summary"])
+        with patch("diditsearch.explain._PROCESS_LIMIT", 4):
+            hit = diagnose_search(self.root, "needle")
+            self.assertIn("more matches", hit["summary"])
+            self.assertIn("process limit", hit["summary"])
 
     def test_literal_match_and_scoped_miss(self):
         self.put("src/a.py", "-needle[.]\nprivate text")
@@ -143,7 +204,7 @@ class AgentTests(unittest.TestCase):
         self.check("partial", 0, "review_file", "pkg/src/item.py")
         self.put(".ignore", "")
         self.put("pkg/.gitignore", "src/\n")
-        self.check("partial", 0, "review_file", "pkg/src")
+        self.check("partial", 0, "review_exclusions", "pkg/src")
 
     def test_directory_search_preserves_workspace_negations(self):
         self.put(".ignore", "!src/.hit\n!src/caller.py\n")
@@ -171,12 +232,12 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(result["skipped_paths"][0]["path"], "pkg/.src/.sibling")
         self.check("matched", 1, "report_match", "pkg/.src/caller.py")
         self.put(".ignore", "/pkg/.src/\n")
-        self.check("partial", 0, "review_file", "pkg/.src")
+        self.check("partial", 0, "review_exclusions", "pkg/.src")
 
     def test_ignored_parent_is_not_unhidden_by_explicit_directory(self):
         self.put(".gitignore", ".config/\n")
         self.put(".config/plugin/module.py")
-        result = self.check("partial", 0, "review_file", ".config/plugin")
+        result = self.check("partial", 0, "review_exclusions", ".config/plugin")
         self.assertEqual(result["matching_paths"], [])
 
     def test_nested_ignore_negations_survive_outer_git_pruning(self):
@@ -194,7 +255,8 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(result["matching_files"], 2)
         self.assertEqual(result["matching_paths"], ["pkg/src/.hit", "pkg/src/caller.py"])
         self.check("matched", 1, "report_match", "pkg/src/caller.py")
-        self.check("partial", 3, "review_file", "pkg/src", pattern="decoy")
+        miss = self.check("partial", 3, "review_file", "pkg/src", pattern="decoy")
+        self.assertEqual(miss["next_step"]["path"], "pkg/src/blocked/decoy.py")
 
     def test_reincluded_directory_still_respects_its_own_exclusions(self):
         self.put(".gitignore", "/pkg/\n")
@@ -222,7 +284,7 @@ class AgentTests(unittest.TestCase):
         self.put("pkg/src/main.py")
         result = self.check("matched", 1, "report_match", "pkg/src")
         self.assertEqual(result["matching_paths"], ["pkg/src/main.py"])
-        self.check("partial", 1, "review_file", "pkg/src", pattern="absent")
+        self.check("partial", 1, "report_scoped_miss", "pkg/src", pattern="absent")
         with patch("diditsearch.explain._NESTED_LIMIT", 0):
             self.check("matched", None, "report_match", "pkg/src", complete=False)
             self.check("partial", None, "narrow_scope", "pkg/src", pattern="absent", complete=False)
@@ -640,12 +702,21 @@ class AgentTests(unittest.TestCase):
         self.check("matched", 41, "report_match", "inner", pattern="NEEDLE", ignore_case=True)
         self.check("no_match", 41, "report_scoped_miss", "inner", pattern="absent")
         self.put(".ignore", f"/{last}\n")
-        self.check("partial", 40, "review_file", "inner")
+        self.check("partial", 40, "report_scoped_miss", "inner")
 
     @patch("diditsearch.explain._GLOB_LIMIT", 1500)
     def test_outer_filters_exceed_spill_budget(self):
         self.put("inner/" + "a" * 50 + "/file.py", "needle excluded")
         self.check_outer_filter_fallback("", "Too many directory filters.")
+
+    @unittest.skipIf(os.name == "nt", "Windows disallows tabs in filenames")
+    def test_outer_limit_reports_single_file_retry(self):
+        self.outer_scope()
+        self.put("inner/" + "a" * 27 + "\t/file.py")
+        # The directory filters exceed the spill budget. The retry fits but contains a tab.
+        with patch("diditsearch.explain._GLOB_LIMIT", 2000):
+            result = self.check("partial", None, "narrow_scope", "inner", complete=False)
+        self.assertEqual(result["summary"], "Cannot encode directory filters as single-line globs.")
 
     @unittest.skipIf(os.name == "nt", "Windows disallows tabs in filenames")
     def test_outer_filters_cannot_encode_tabs(self):
@@ -693,8 +764,9 @@ class AgentTests(unittest.TestCase):
     def test_hidden_binary_and_directory_examples(self):
         self.put("src/.hidden")
         self.put("src/visible", "other")
-        result = self.check("no_match", 1, "review_file", "src")
-        self.assertEqual(result["next_step"]["path"], "src/.hidden")
+        result = self.check("no_match", 1, "report_scoped_miss", "src")
+        self.assertNotIn("path", result["next_step"])
+        self.assertEqual(result["skipped_paths"][0]["path"], "src/.hidden")
         self.put("other/.cache/file")
         self.put("other/data.bin", "\0needle")
         result = self.check("partial", 0, "review_exclusions", "other")
