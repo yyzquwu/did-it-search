@@ -166,6 +166,7 @@ class _Ripgrep:
             command = tuple(arg for arg in command if arg != "--no-config")
             env = dict(os.environ, RIPGREP_CONFIG_PATH=str(config))
         self.runs -= 1
+        budget = self.left
         out, err = bytearray(), bytearray()
         with subprocess.Popen((*command, *args), cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
@@ -188,7 +189,6 @@ class _Ripgrep:
                 for reader in readers:
                     if reader.ident is not None:
                         reader.join()
-            budget = self.left
             self.left -= len(out) + len(err)
             if self.left < 0 or len(err) > 8192:
                 raise _OutputLimit(out, budget)
