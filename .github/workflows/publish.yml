@@ -4,15 +4,15 @@ on:
   workflow_dispatch:
     inputs:
       reviewed_commit:
-        description: Full commit SHA reviewed for tag v0.10.1
+        description: Reviewed v0.10.1 tag target — ad2dd01efd364ee9094f3835f1674ab16194ac75
         required: true
         type: string
       wheel_sha256:
-        description: Reviewed SHA256 of did_it_search-0.10.1-py3-none-any.whl
+        description: Reviewed SHA256 of did_it_search-0.10.1-py3-none-any.whl — 8a5a52d240caad547db777a008b804547f9ef4fe1073a261ec4f349767084684
         required: true
         type: string
       sdist_sha256:
-        description: Reviewed SHA256 of did_it_search-0.10.1.tar.gz
+        description: Reviewed SHA256 of did_it_search-0.10.1.tar.gz — 116c3571f5d5c8df614f02bafa5a0ee36675b33f753ec6c1a64e2e0a729406eb
         required: true
         type: string
 
