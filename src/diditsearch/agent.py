@@ -14,6 +14,10 @@ def _relative(name):
                     for p in name.replace("\\", "/").split("/")))
 
 
+def _safe_path(name):
+    return len(name) <= 1024 and "\\" not in name and _relative(name)
+
+
 def _scope(root, path):
     try:
         root = os.fspath(root)
@@ -150,7 +154,7 @@ def diagnose_search(root, pattern, path=".", glob=None, *, timeout=5.0, ignore_c
     skipped = []
     for item in report["skipped_paths"]:
         name = (base / item["path"]).as_posix()
-        if len(name) <= 1024 and "\\" not in name and _relative(name):
+        if _safe_path(name):
             skipped.append({"path": name, "kind": item["kind"], "is_dir": item["is_dir"]})
     result = {
         "schema_version": 1, "status": report["status"], "coverage_complete": report["coverage_complete"],
@@ -166,25 +170,18 @@ def diagnose_search(root, pattern, path=".", glob=None, *, timeout=5.0, ignore_c
         if matches.variant and result["next_step"]["action"] == "report_scoped_miss":
             file, line = matches.variant
             name = file.relative_to(root).as_posix()
-            if len(name) <= 1024 and "\\" not in name and _relative(name):
+            if _safe_path(name):
                 result["next_step"] = {"action": "review_variant", "path": name, "line": line}
                 summary += " " + _VARIANT_NOTE
         if matches.probe_path and result["next_step"]["action"] != "review_variant":
             try:
-                found = matches.probe_path()
+                if name := matches.probe_path(_safe_path):
+                    summary += " Match found outside this path."
+                    result["next_step"] = dict(action="review_path", path=name, glob=glob, requires_approval=True)
             except _TimeLimit:
                 summary += " Check outside this path incomplete."
             except (_Incomplete, OSError, ValueError):
                 pass
-            else:
-                # Name the closest folder that is safe to return, or a file at the root.
-                # Never the whole workspace: its listing can exceed the limits.
-                for place in () if found is None else (*found.parents[:-1], found):
-                    name = place.as_posix()
-                    if len(name) <= 1024 and "\\" not in name and _relative(name):
-                        summary += " Match found outside this path."
-                        result["next_step"] = dict(action="review_path", path=name, glob=glob, requires_approval=True)
-                        break
     if summary:
         result["summary"] = summary
     if len(skipped) < len(report["skipped_paths"]):

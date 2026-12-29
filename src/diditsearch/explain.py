@@ -896,16 +896,14 @@ def _first_hit(rg, base, files, literal, limit):
     return False
 
 
-def _hit_outside_path(rg, workspace, target, glob, literal, limit):
+def _hit_outside_path(rg, workspace, target, glob, literal, limit, safe_path):
     rg.remaining()
     if workspace != workspace.parent:
         rg.metadata.setdefault(str(workspace.parent), False)
     rg.left = min(rg.left, 128 * 1024)
-    positive = bool(glob and not glob.startswith(("!", "#")))
-    selection = ("--glob", glob) if glob else ()
-    flags = selection
+    flags = ("--glob", glob) if glob else ()
     # Unlike a positive --glob, a filename type still honors ignores.
-    if positive:
+    if glob and not glob.startswith(("!", "#")):
         flags = ("--type-add", "probe:" + glob, "--type", "probe")
     exclude = "!/" + "/".join(map(_literal_glob, target.relative_to(workspace).parts))
     found = None
@@ -915,26 +913,27 @@ def _hit_outside_path(rg, workspace, target, glob, literal, limit):
         # rg flushes newline records immediately but buffers NULs. A filename
         # can contain newlines, so verify even the literal on the exact path.
         rel = Path(os.fsdecode(raw))
-        if rel.anchor or ".." in rel.parts or not rel.name or any(p.casefold() == ".git" for p in rel.parts):
+        if rel.anchor or ".." in rel.parts or not rel.name or not safe_path(rel.as_posix()):
             return False
         path = workspace / rel
-        if path.is_relative_to(target):
-            return False
         try:
-            if _path(path) != path or not path.is_file():
+            if path.is_relative_to(target) or _path(path) != path or not path.is_file():
                 return False
         except (OSError, ValueError):
             return False
         if rg.in_metadata(str(path.parent)):
             return False
-        filters = tuple(_prune(rel.parts))
-        if positive and path not in _files(rg, workspace, "--no-require-git", "--hidden", *filters):
+        if path not in _files(rg, workspace, "--no-require-git", *flags, *_prune(rel.parts)):
             return False
-        if path not in _files(rg, workspace, "--no-require-git", *selection, *filters):
+        # An explicit retry applies its glob separately and can start at a nested checkout.
+        if path not in _selected(rg, path, False, glob, workspace):
             return False
-        if not _first_hit(rg, workspace, {path}, literal, limit):
+        root = _walk_root(path.parent, workspace)
+        if root != workspace and path not in _workspace_walk(rg, root, path, True):
             return False
-        found = rel
+        if not _first_hit(rg, path.parent, {path}, literal, limit):
+            return False
+        found = rel.as_posix()
         return True
 
     cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()

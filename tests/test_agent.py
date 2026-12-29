@@ -430,9 +430,9 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(miss["matching_paths"], [])
         self.assertEqual(miss["matching_files"], 0)
         self.assertIn("Match found outside this path.", miss["summary"])
-        self.assertEqual(miss["next_step"], dict(action="review_path", path="packages/sub", glob="*.py",
+        self.assertEqual(miss["next_step"], dict(action="review_path", path="packages/sub/main.py", glob="*.py",
                                                  requires_approval=True))
-        self.check("matched", 1, "report_match", "packages/sub", "*.py")
+        self.check("matched", 1, "report_match", "packages/sub/main.py", "*.py")
         self.put("docs/read.txt")
         self.check("no_match", 1, "review_glob", "docs", "*.py")
         self.put("docs/read.py", "Needle")
@@ -455,6 +455,7 @@ class AgentTests(unittest.TestCase):
     def test_outside_path_stream_stops_on_verified_candidate(self):
         self.put("docs/read", "other")
         self.put("pkg/source")
+        self.put("unsafe/data")
         self.put("fake/data", "unrelated")
         self.put("bin/data", "needle\0")
         self.put("skip/data")
@@ -465,39 +466,39 @@ class AgentTests(unittest.TestCase):
         def stream(command, **kwargs):
             if "--line-buffered" in command:
                 # A newline in a name can split a record. Never trust the pieces.
-                output = b"../escape\nfake/data\nbin/data\nskip/data\npkg/source\n"
+                output = b"../escape\nunsafe/data\nfake/data\nbin/data\nskip/data\npkg/source\n"
                 script = f"import sys,time; sys.stdout.buffer.write({output!r}); sys.stdout.flush(); time.sleep(5)"
                 proc = popen([sys.executable, "-c", script], **kwargs)
                 probes.append(proc)
                 return proc
             return popen(command, **kwargs)
 
-        with patch("subprocess.Popen", stream):
+        with (patch("subprocess.Popen", stream),
+              patch("diditsearch.agent._relative", lambda p: "unsafe" not in p)):
             result = self.check("no_match", 1, "review_path", "docs")
-        self.assertEqual(result["next_step"]["path"], "pkg")
+        self.assertEqual(result["next_step"]["path"], "pkg/source")
         self.assertEqual(len(probes), 1)
         self.assertIsNotNone(probes[0].returncode)
         self.assertNotEqual(probes[0].returncode, 0)
 
     @patch("diditsearch.explain._PROBE_SECONDS", 3)
     def test_outside_path_names_a_safe_place(self):
-        self.put("docs/read", "other_text")
-        for name, place in (("top.py", "top.py"), ("pkg/bad/x.py", "pkg"), ("bad/x.py", None)):
-            with self.subTest(name=name), patch("diditsearch.agent._relative", lambda path: "bad" not in path):
-                file = self.put(name)
-                self.addCleanup(file.unlink, missing_ok=True)
-                miss = self.check("no_match", 1, "review_path" if place else "report_scoped_miss", "docs")
-                file.unlink()
-                self.assertEqual("Match found outside this path." in miss["summary"], bool(place))
-                self.assertEqual(miss["next_step"].get("path"), place)
+        self.put("docs/read", "other")
+        self.put("pkg/bad.py")
+        with patch("diditsearch.agent._relative", lambda p: "bad" not in p):
+            self.check("no_match", 1, "report_scoped_miss", "docs")
 
     @patch("diditsearch.explain._PROBE_SECONDS", 3)
-    def test_file_at_the_root_matches_when_followed(self):
+    def test_outside_file_matches_when_followed(self):
         self.put("docs/read.py", "other")
-        self.put("top.py")
-        step = self.check("no_match", 1, "review_path", "docs", "*.py")["next_step"]
-        self.assertEqual(step["path"], "top.py")
-        self.check("matched", 1, "report_match", step["path"], step["glob"])
+        (self.root.parent / ".ignore").write_text("*.py\n")
+        for name, glob in (("top.py", "*.py"), ("pkg/.hidden.py", "*.py"), ("pkg/UPPER.PY", "!*.pyx")):
+            with self.subTest(name=name):
+                file = self.put(name)
+                step = self.check("no_match", 1, "review_path", "docs", glob)["next_step"]
+                self.assertEqual((step["path"], step["glob"]), (name, glob))
+                self.check("matched", 1, "report_match", step["path"], step["glob"])
+                file.unlink()
 
     def test_withheld_variant_does_not_hide_outside_match(self):
         self.put("docs/bad", "search_parallel")
@@ -505,7 +506,7 @@ class AgentTests(unittest.TestCase):
         with (patch("diditsearch.agent._relative", lambda path: "bad" not in path),
               patch("diditsearch.explain._PROBE_SECONDS", 3)):
             step = self.check("no_match", 1, "review_path", "docs", pattern="searchParallel")["next_step"]
-        self.assertEqual(step["path"], "src")
+        self.assertEqual(step["path"], "src/main")
 
     @patch("diditsearch.explain._PROBE_SECONDS", 3)
     def test_outside_path_candidate_limit(self):
@@ -540,8 +541,8 @@ class AgentTests(unittest.TestCase):
     def test_outside_path_withholds_unsafe_folder(self):
         self.put("docs/read", "other")
         self.put("unsafe:name/src")
-        miss = self.check("no_match", 1, "review_path", "docs")
-        self.assertEqual(miss["next_step"]["path"], ".")
+        self.put(r"pkg/unsafe\name")
+        miss = self.check("no_match", 1, "report_scoped_miss", "docs")
         self.assertNotIn("unsafe", json.dumps(miss))
 
     @patch("diditsearch.explain._PROBE_SECONDS", 3)
@@ -1172,7 +1173,7 @@ class AgentTests(unittest.TestCase):
                 self.assertEqual(result["matching_paths"], ["src/" + name])
         miss = self.check("no_match", 2, "review_path", "src", pattern="decoy")
         self.assertEqual(miss["matching_paths"], [])
-        self.assertEqual(miss["next_step"]["path"], "other")
+        self.assertEqual(miss["next_step"]["path"], "other/caller.py")
         result = self.check("no_match", 1, "report_scoped_miss", "src", "!*.py")
         self.assertEqual(result["matching_paths"], [])
 
