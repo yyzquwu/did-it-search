@@ -18,6 +18,7 @@ from typing import Literal, TypedDict
 
 _OUTPUT_LIMIT = 4 * 1024 * 1024
 _PROCESS_LIMIT = 64
+_CASE_PROBE_SECONDS = 0.25
 _ARG_LIMIT = 24_000
 _GLOB_LIMIT = 1024 * 1024
 _METADATA = ("--iglob" if os.name == "nt" else "--glob", "!**/.git")
@@ -58,6 +59,7 @@ class ExplainReport(TypedDict):
 
 class _Matches:
     def __init__(self):
+        self.case_hit = False
         self.ignore_parse_error = False
         self.encoding_note = None
         self.limit = None
@@ -583,24 +585,30 @@ def _name_batches(names, limit, config):
         yield batch
 
 
-def _scan_files(rg, base, flags, paths, use_config):
-    """Return name records, clean exit and batch coverage for a filename-only scan."""
+def _run_scan(rg, base, flags, paths, use_config):
+    # Stats prevent --quiet from stopping at the first match.
+    stats = () if flags[0] == "--quiet" else ("--stats",)
     with ExitStack() as stack:
         config = None
         if use_config:
-            # Keep the stats marker with the paths to detect ignored configs.
+            # Keep any stats marker with the paths to detect ignored configs.
             try:
                 tmp = stack.enter_context(TemporaryDirectory())
                 config = Path(tmp) / "paths"
-                config.write_text("--stats\n" + "\n".join(paths), encoding="utf-8", newline="\n")
+                config.write_text("\n".join((*stats, *paths)), encoding="utf-8", newline="\n")
             except OSError as exc:
                 raise _ConfigUnavailable from exc
-        args = (*flags, "--") if use_config else ("--stats", *flags, "--", *paths)
-        try:
-            code, out, err = rg.run(base, *_SCAN, "--max-count", "1", *args, config=config)
-        except (_Incomplete, OSError):
-            rg.scan_incomplete = True
-            raise
+        args = (*flags, "--") if use_config else (*stats, *flags, "--", *paths)
+        return rg.run(base, *_SCAN, "--max-count", "1", *args, config=config)
+
+
+def _scan_files(rg, base, flags, paths, use_config):
+    """Return name records, clean exit and batch coverage for a filename-only scan."""
+    try:
+        code, out, err = _run_scan(rg, base, flags, paths, use_config)
+    except (_Incomplete, OSError):
+        rg.scan_incomplete = True
+        raise
 
     # Explicit directories are skipped at depth zero. The stats suffix
     # follows the last NUL, so even a filename containing newlines is safe.
@@ -899,6 +907,11 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         # Unicode simple case folding includes long s and the Kelvin sign.
         check_utf8 = not pattern.isascii() or (ignore_case and any(c in "sSkK" for c in pattern))
         text_names = []
+        # Ripgrep may know newer Unicode case pairs than this Python.
+        probe_case = matches is not None and not ignore_case and (
+            not pattern.isascii() or pattern.lower() != pattern.upper()
+        )
+        case_batches = []
         filter_reason = None
         used_fallback = False
 
@@ -957,6 +970,8 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                 searched += len(paths)
                 if check_utf8 and not matched:
                     text_names.extend(paths)
+                if probe_case and not matched:
+                    case_batches.append((paths, config))
                 incomplete |= not clean
             if grouped or (config and classified):
                 record_binary(excluded)
@@ -1141,6 +1156,23 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
             extra_detail = " " + encoding_note
             if matches is not None:
                 matches.encoding_note = encoding_note
+    # Replay only verified text batches after all required work. A quiet hit
+    # needs no filenames or stats and never contributes to the exact counts.
+    if case_batches and not matched and not extra_detail:
+        # This is the final scan. Share one shorter deadline across all batches.
+        rg.deadline = min(rg.deadline, time.monotonic() + _CASE_PROBE_SECONDS)
+        try:
+            for paths, config in case_batches:
+                # No ordered output is needed for this existence check.
+                threads = ("--threads=4",) if len(paths) >= _LARGE_TREE else ()
+                flags = ("--quiet", *threads, "--fixed-strings", "--ignore-case", *multiline, "-e", pattern)
+                code, _, err = _run_scan(rg, base, flags, paths, config)
+                rg.remaining()
+                if err or code != 1:
+                    matches.case_hit = code == 0 and not err
+                    break
+        except (_Incomplete, _ConfigUnavailable, OSError):
+            pass
     status = "matched" if matched else "partial" if ignored or binary or encoding_note else "no_match"
     return _result(status, detail + _skip_note(ignored, hidden, binary) + extra_detail, searched,
                    skipped_paths=examples, coverage_complete=not extra_detail)

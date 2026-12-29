@@ -119,6 +119,10 @@ class AgentCliTests(unittest.TestCase):
                 self.assertTrue(data["next_step"]["requires_approval"])
                 for i in range(5):
                     (self.root / f"visible{i}.py").write_text("legacy_export()")
+                hint = await client.call_tool(TOOL, {"pattern": "LEGACY_EXPORT"})
+                self.assertFalse(hint.isError, hint.content)
+                self.assertEqual(hint.structuredContent["next_step"],
+                                 {"action": "retry_ignore_case", "ignore_case": True})
                 folded = await client.call_tool(TOOL, {"pattern": "LEGACY_EXPORT", "ignore_case": True})
                 self.assertFalse(folded.isError, folded.content)
                 matches = await client.call_tool(TOOL, ARGS)

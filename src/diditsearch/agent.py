@@ -51,6 +51,8 @@ def _summary(report, matches):
         message = f"Match found. Searched {files}."
     else:
         message = f"No match in the {files} searched."
+        if matches.case_hit:
+            message += " Text found in a different case."
     counts = [f"{n} {kind} file{'s' if n != 1 else ''}"
               for kind, n in matches.skipped_counts.items() if n]
     return message + (" Skipped " + ", ".join(counts) + "." if counts else "")
@@ -72,6 +74,8 @@ def _next(report, path, glob, skipped, matches, pattern):
         return {"action": "review_ignore_rules", "requires_approval": True}
     if not report["coverage_complete"]:
         return {"action": "narrow_scope"}
+    if matches.case_hit:
+        return {"action": "retry_ignore_case", "ignore_case": True}
     if status == "no_files" and glob is not None and all(p["kind"] == "excluded" for p in report["skipped_paths"]):
         return {"action": "review_glob", "path": path, "glob": None, "requires_approval": True}
     if status == "partial" or report["skipped_paths"]:

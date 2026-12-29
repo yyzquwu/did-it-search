@@ -43,7 +43,9 @@ _TOOLS = {
          "skipped_paths_withheld": {"type": "boolean", "const": True,
                                     "description": "Present when the output filter withheld a skipped example."},
          "next_step": {"type": "object", "required": ["action"],
-                       "description": _REVIEW_IGNORE_RULES}},
+                       "description": _REVIEW_IGNORE_RULES + " For retry_ignore_case, repeat the same pattern, "
+                                      "path and glob with ignore_case: true. The automatic check can time out "
+                                      "without a hint."}},
     ),
 }
 
