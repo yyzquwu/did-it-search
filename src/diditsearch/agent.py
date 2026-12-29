@@ -36,6 +36,8 @@ def _scope(root, path):
 
 
 def _summary(report, matches):
+    if matches.encoding_note == _INVALID_UTF8:
+        return "Some searched text is invalid UTF-8. Ask before retrying with a UTF-8 copy."
     if matches.encoding_note:
         return matches.encoding_note
     if not report["coverage_complete"]:

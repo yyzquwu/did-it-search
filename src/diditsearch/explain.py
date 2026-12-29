@@ -125,14 +125,37 @@ def _rg_path():
 
 class _Ripgrep:
     def __init__(self, deadline, executable):
+        self.metadata = {}
         self.deadline = deadline
         self.left = _OUTPUT_LIMIT
         self.runs = _PROCESS_LIMIT
         self.scan_incomplete = False
-        self.config_failed = False
         if not executable:
             raise ValueError("ripgrep (rg) must be available on PATH.")
         self.command = (os.path.abspath(executable), "--no-config", "--no-follow", "--threads=1")
+
+    def in_metadata(self, directory):
+        # Cache each directory across listings. A checkout inside a bare
+        # repository starts a new source tree, even below a metadata folder.
+        pending = []
+        while directory not in self.metadata:
+            self.remaining()
+            pending.append(directory)
+            parent = os.path.dirname(directory)
+            if directory == parent:
+                break
+            directory = parent
+        inside = self.metadata.get(directory, False)
+        for path in reversed(pending):
+            if inside:
+                inside = not os.path.exists(os.path.join(path, ".git"))
+            elif (os.path.isfile(os.path.join(path, "HEAD"))
+                  and not os.path.exists(os.path.join(path, ".git"))):
+                root = Path(path)
+                inside = ((root / "commondir").is_file() and (root / "gitdir").is_file()
+                          or (root / "objects").is_dir() and (root / "refs").is_dir() and (root / "config").is_file())
+            self.metadata[path] = inside
+        return inside
 
     def remaining(self):
         remaining = self.deadline - time.monotonic()
@@ -293,7 +316,8 @@ def _files(rg, cwd, *args, paths=(".",)):
         ):
             raise _IgnoreParseError(message)
         raise _Incomplete(message)
-    return {cwd / name for name in os.fsdecode(bytes(out)).split("\0") if name}
+    files = (cwd / name for name in os.fsdecode(bytes(out)).split("\0") if name)
+    return {p for p in files if not rg.in_metadata(os.path.dirname(p))}
 
 
 def _selected(rg, target, directory, glob, workspace=None):
@@ -542,42 +566,44 @@ def _name_batches(names, limit, config):
 
 def _scan_files(rg, base, flags, paths, use_config):
     """Return name records, clean exit and batch coverage for a filename-only scan."""
-    if use_config:
-        # Missing statistics signal an ignored config. Only prefixed
-        # relative names follow the marker, one argument per line.
-        with ExitStack() as stack:
+    with ExitStack() as stack:
+        config = None
+        if use_config:
+            # Keep the stats marker with the paths to detect ignored configs.
             try:
                 tmp = stack.enter_context(TemporaryDirectory())
                 config = Path(tmp) / "paths"
                 config.write_text("--stats\n" + "\n".join(paths), encoding="utf-8", newline="\n")
             except OSError as exc:
                 raise _ConfigUnavailable from exc
-            code, out, err = rg.run(base, *_SCAN, "--max-count", "1", *flags, "--", config=config)
-    else:
-        # Keep checking counts when a config batch is retried via argv.
-        stats_flags = ("--stats", "--max-count", "1") if rg.config_failed else ()
-        code, out, err = rg.run(base, *_SCAN, *stats_flags, *flags, "--", *paths)
+        args = (*flags, "--") if use_config else ("--stats", *flags, "--", *paths)
+        try:
+            code, out, err = rg.run(base, *_SCAN, "--max-count", "1", *args, config=config)
+        except (_Incomplete, OSError):
+            rg.scan_incomplete = True
+            raise
 
     # Explicit directories are skipped at depth zero. The stats suffix
     # follows the last NUL, so even a filename containing newlines is safe.
     names, _, stats = out.rpartition(b"\0")
     count = re.search(rb"(?m)^(\d+) files searched\r?$", stats)
     clean = code in (0, 1) and not err
-    full = int(count[1]) == len(paths) if count else not (use_config or rg.config_failed)
+    full = count is not None and int(count[1]) == len(paths)
     rg.scan_incomplete |= not clean or not full
     if use_config and not count:
         raise _ConfigUnavailable
     return names, clean, full
 
 
-def _check_encoding(rg, base, names, use_config):
+def _check_encoding(rg, base, names, use_config, config_failed):
     # A Unicode regex spans a whole line only if every byte decodes.
     flags = ("--text", "--invert-match", "--line-regexp", "--files-with-matches", "-e", ".*")
     limit = _ARG_LIMIT - _arg_size((*rg.command, *_SCAN, *flags, "--")) - 128
+    use_config = use_config and not config_failed
     if not use_config:
         batches = list(_name_batches(names, limit, False))
         # Even small grouped scans can leave too few launches for argv.
-        if len(batches) > rg.runs and not rg.config_failed and sys.getfilesystemencoding() == "utf-8":
+        if len(batches) > rg.runs and not config_failed and sys.getfilesystemencoding() == "utf-8":
             use_config = all(name.isprintable() and not name[-1].isspace() for name in names)
     if use_config:
         batches = _name_batches(names, _GLOB_LIMIT, True)
@@ -594,9 +620,11 @@ def _check_encoding(rg, base, names, use_config):
 def _classify(rg, base, batch, use_config):
     # Print only binary names in large batches. On read errors require
     # positive evidence of text before accepting any matches.
+    # With --stats, consume the rest of the line once even on invalid UTF-8.
+    nul = r"(?-u)\x00.*"
     clean = True
     if use_config:
-        flags = ("--text", "--files-with-matches", "-e", r"\x00")
+        flags = ("--text", "--files-with-matches", "-e", nul)
         out, clean, full = _scan_files(rg, base, flags, batch, use_config)
         if clean and full:
             excluded = _names(out)
@@ -606,15 +634,11 @@ def _classify(rg, base, batch, use_config):
                 raise _Incomplete("Unexpected binary file names.")
             return paths, excluded, True
 
-    flags = ("--text", "--files-without-match", "-e", r"\x00")
+    flags = ("--text", "--files-without-match", "-e", nul)
     out, verified, full = _scan_files(rg, base, flags, batch, use_config)
     text = _names(out)
     paths = [name for name in batch if Path(name) in text]
     excluded = set(map(Path, batch)) - text if full else set()
-    # Ordinary argv scans have no count. Depth zero silently skips directories.
-    if not use_config and any(not (base / p).is_file() for p in excluded):
-        rg.scan_incomplete = True
-        excluded.clear()
     return paths, excluded, clean and verified
 
 
@@ -625,7 +649,7 @@ def _inventory(rg, target, suffix, known, *, hidden=False):
     known_names = set(map(str, known))
     prefix = len(os.fsencode(target))
     left = _OUTPUT_LIMIT
-    stack = [target]
+    stack = [str(target)]
     while stack:
         parent = stack.pop()
         with os.scandir(parent) as entries:
@@ -641,14 +665,14 @@ def _inventory(rg, target, suffix, known, *, hidden=False):
                 if dot and not (hidden or included):
                     continue
                 if entry.is_dir(follow_symlinks=False):
-                    stack.append(parent / entry.name)
+                    stack.append(entry.path)
                 elif (not suffix or included) and entry.is_file(follow_symlinks=False):
-                    if entry.path in known_names:
+                    if entry.path in known_names or rg.in_metadata(parent):
                         continue
                     left -= len(os.fsencode(entry.path)) - prefix + 2
                     if left < 0:
                         raise _Limit("Search exceeded its inventory limit.")
-                    files.add(parent / entry.name)
+                    files.add(Path(entry.path))
     return files
 
 
@@ -805,6 +829,8 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         root = _walk_root(base, workspace)
         glob_args = ("--glob", glob) if glob is not None else ()
         explicit = not directory or bool(glob and not glob.startswith(("!", "#") if workspace else "!"))
+        if not directory and rg.in_metadata(str(base)):
+            return _result("no_files", "Git metadata is outside the search scope.", 0, coverage_complete=True)
         scope = set()
         if not directory:
             scope = _selected(rg, target, False, glob, workspace)
@@ -870,7 +896,9 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
             str(p).isprintable() and not p.name[-1].isspace() for p in chain(eligible, pending)
         )
 
-        def confirm(paths, out):
+        group_hits = set()
+
+        def confirm(paths, out, grouped):
             nonlocal matched
             # Require exact argv names, including the relative path prefix.
             hits = set(os.fsdecode(bytes(out)).split("\0"))
@@ -879,7 +907,9 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
             if confirmed:
                 matched = True
                 if matches is not None:
-                    matches.add(base, confirmed)
+                    matches.add(base, confirmed - group_hits)
+                    if grouped:
+                        group_hits.update(confirmed)
             return confirmed == hits
 
         def scan(batch, *, grouped=False, config=False):
@@ -897,12 +927,12 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                 try:
                     out, ok, full = _scan_files(rg, base, flags, paths, config)
                 except _OutputLimit as exc:
-                    confirm(paths, exc.records)
+                    confirm(paths, exc.records, grouped)
                     raise
+                clean &= confirm(paths, out, grouped)
                 clean &= ok and full
                 if grouped and not clean:
                     raise _Incomplete("Incomplete literal search.")
-                clean &= confirm(paths, out)
                 searched += len(paths)
                 if check_utf8 and not matched:
                     text_names.extend(paths)
@@ -919,6 +949,7 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                 size = 1
                 while group := list(islice(paths, size)):
                     if size > 1:
+                        group_hits.clear()
                         try:
                             candidates = set(group)
                             allowed = candidates & _outer_group(rg, outer, parent, candidates, flags)
@@ -981,13 +1012,14 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                 scope.update(recovered)
                 eligible.update(recovered)
 
+        config_failed = False
         for batch in batches():
-            if not rg.config_failed:
+            if not config_failed:
                 try:
                     scan(batch, config=use_config)
                     continue
                 except _ConfigUnavailable:
-                    rg.config_failed = True
+                    config_failed = True
             # Remaining config batches can also exceed the argv cap.
             for small in _batches((base / name for name in batch), base, limit):
                 scan(small)
@@ -1071,7 +1103,7 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         detail = "Found a literal match."
     elif text_names and not extra_detail:
         try:
-            encoding_note = _check_encoding(rg, base, text_names, use_config and not rg.config_failed)
+            encoding_note = _check_encoding(rg, base, text_names, use_config, config_failed)
         except (_Incomplete, _ConfigUnavailable, OSError) as exc:
             encoding_note = "Text encoding could not be checked."
             if isinstance(exc, _Limit):

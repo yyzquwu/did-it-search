@@ -1,6 +1,7 @@
 import json
 import os
 import shutil
+import subprocess
 import unittest
 from contextlib import chdir
 from pathlib import Path
@@ -21,6 +22,85 @@ class AgentTests(unittest.TestCase):
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_bytes(data.encode())
         return file
+
+    def test_checkout_with_git_metadata_markers(self):
+        (self.root / ".git").mkdir()
+        self.put("nested/.git", "gitdir: ../.git\n")
+        for checkout in (self.root / "nested", self.root):
+            for name in ("HEAD", "config"):
+                (checkout / name).touch()
+            for name in ("objects", "refs"):
+                (checkout / name).mkdir()
+            hit = self.put(checkout / "src/hit.txt")
+            path = hit.relative_to(self.root)
+            for glob in (None, "*.txt"):
+                with self.subTest(path=path, glob=glob, interface="cli"):
+                    self.assertEqual(explain("needle", hit, glob)["status"], "matched")
+                with self.subTest(path=path, glob=glob, interface="agent"):
+                    result = diagnose_search(self.root, "needle", path, glob)
+                    self.assertEqual(result["matching_paths"], [path.as_posix()])
+
+    @unittest.skipUnless(shutil.which("git"), "Git is unavailable")
+    def test_git_metadata_outside_dot_git(self):
+        admin = self.root / "admin"
+        subprocess.run(["git", "init", "-q", "--separate-git-dir", admin, self.root], check=True)
+        self.put("admin/info/private.txt")
+        self.put("source.txt")
+        for path in (".", "admin", "admin/info/private.txt"):
+            result = diagnose_search(self.root, "needle", path, "*.txt")
+            self.assertEqual(result["matching_paths"], ["source.txt"] if path == "." else [])
+            self.assertEqual(result["skipped_paths"], [])
+        bare = self.root / "archive"
+        subprocess.run(["git", "init", "-q", "--bare", bare], check=True)
+        self.put("archive/private.txt")
+        self.assertEqual(diagnose_search(bare, "needle")["status"], "no_files")
+        self.assertEqual(diagnose_search(self.root, "needle")["files_searched"], 1)
+
+    @unittest.skipUnless(shutil.which("git"), "Git is unavailable")
+    def test_checkout_boundaries_in_worktree_layouts(self):
+        def git(*args):
+            subprocess.run(["git", *args], check=True, capture_output=True, timeout=15)
+
+        for layout in ("bare", "wrapper", "checkout"):
+            with self.subTest(layout=layout):
+                root = self.root / layout
+                admin = {"bare": root, "wrapper": root / ".bare", "checkout": root / ".git"}[layout]
+                if layout == "checkout":
+                    git("init", "-q", root)
+                else:
+                    git("init", "-q", "--bare", admin)
+                if layout == "wrapper":
+                    self.put(root / ".git", "gitdir: .bare\n")
+                parent = root / ".worktrees" if layout == "checkout" else root
+                for branch in ("first", "second"):
+                    tree = parent / branch
+                    git("--git-dir", admin, "worktree", "add", "--orphan", "-b", branch, tree)
+                    self.put(tree / "src/hit.py")
+                    self.put(admin / "worktrees" / branch / "decoy.py")
+                self.put(admin / "modules/sub/decoy.py")
+                for path, count in ((parent, 2), (parent / "first", 1), (parent / "first/src", 1),
+                                    (parent / "first/src/hit.py", 1)):
+                    for glob in (None, "*.py"):
+                        result = diagnose_search(root, "needle", path.relative_to(root), glob)
+                        self.assertEqual(result["matching_files"], count, result)
+                        expected = [(parent / name / "src/hit.py").relative_to(root).as_posix()
+                                    for name in ("first", "second")[:count]]
+                        self.assertEqual(result["matching_paths"], expected)
+                        report = explain("needle", path, glob)
+                        self.assertEqual((report["status"], report["files_searched"]), ("matched", count))
+                self.assertEqual(diagnose_search(parent / "first", "needle")["matching_paths"], ["src/hit.py"])
+                self.assertEqual(diagnose_search(root, "needle")["matching_files"], 0 if layout == "checkout" else 2)
+
+    def test_partial_git_layout_and_nested_checkout_are_source(self):
+        self.put("fixture/HEAD", "sample")
+        self.put("fixture/refs/sample.py")
+        self.put("fixture/objects/sample.py")
+        self.assertEqual(diagnose_search(self.root, "needle")["matching_files"], 2)
+        self.put("fixture/config", "[core]\n\tbare = true\n")
+        (self.root / "fixture/project/.git").mkdir(parents=True)
+        self.put("fixture/project/hit.py")
+        self.put("fixture/project/.git/modules/sub/decoy.py")
+        self.assertEqual(diagnose_search(self.root, "needle")["matching_paths"], ["fixture/project/hit.py"])
 
     def test_invalid_inputs_never_search(self):
         bad = {"pattern": ["", None, 42, "x\0", "\ud800", "p" * 4097],
@@ -169,9 +249,35 @@ class AgentTests(unittest.TestCase):
             self.put(f"{i:03}-{'x' * width}.go", data)
         return self.put("last.go", data)
 
+    def test_large_inventory_and_config_exclude_git_metadata(self):
+        self.large_files()
+        for i in range(9):
+            self.put(f"source/{i}.go", "")
+        self.put("archive/HEAD")
+        self.put("archive/config")
+        self.put("archive/objects/private.go")
+        self.put("archive/refs/.hidden.go")
+        run = _Ripgrep.run
+        configs = []
+
+        def observe(rg, cwd, *args, config=None):
+            if config:
+                configs.append(config.read_bytes())
+            return run(rg, cwd, *args, config=config)
+
+        with patch.object(_Ripgrep, "run", observe):
+            for glob in (None, "*.go"):
+                for result in (explain("needle", self.root, glob), diagnose_search(self.root, "needle", ".", glob)):
+                    self.assertEqual(result["files_searched"], 521)
+                    self.assertTrue(result["coverage_complete"])
+                    self.assertEqual(result["skipped_paths"], [])
+                    self.assertNotEqual(result["status"], "matched")
+        self.assertTrue(configs)
+        self.assertNotIn(b"archive", b"".join(configs))
+
     def test_large_stats_stop_after_first_matching_line(self):
         self.large_files("needle\n" * 20)
-        self.put("asset", "\0\n" * 100_000)
+        self.put("asset", "\0" * 100_000 + "\n\0")
         counts = []
         run = _Ripgrep.run
 
@@ -186,6 +292,34 @@ class AgentTests(unittest.TestCase):
         with patch.object(_Ripgrep, "run", observe):
             self.check("matched", 512, "report_match")
         self.assertEqual(counts, [1, 512])
+
+    def test_argv_scans_require_a_full_count(self):
+        self.put("a", "")
+        last = self.put("b", "")
+        run = _Ripgrep.run
+
+        def interrupt(rg, cwd, *args, **kwargs):
+            if phase not in args:
+                return run(rg, cwd, *args, **kwargs)
+            if missing_stats:
+                code, out, err = run(rg, cwd, *args, **kwargs)
+                return code, out[:out.rfind(b"\0") + 1], err
+            last.unlink()
+            last.mkdir()
+            try:
+                return run(rg, cwd, *args, **kwargs)
+            finally:
+                last.rmdir()
+                last.touch()
+
+        for phase in ("--text", "--fixed-strings"):
+            for missing_stats in (False, True):
+                with (self.subTest(phase=phase, missing_stats=missing_stats),
+                      patch.object(_Ripgrep, "run", interrupt)):
+                    report = diagnose_search(self.root, "needle")
+                    self.assertEqual(report["status"], "partial", report)
+                    self.assertFalse(report["coverage_complete"])
+                    self.assertEqual(report["skipped_paths"], [])
 
     def test_large_directory_replacement(self):
         last = self.large_files()
@@ -319,7 +453,7 @@ class AgentTests(unittest.TestCase):
         scandir = os.scandir
 
         def unreadable(path):
-            if path == hidden:
+            if str(path) == str(hidden):
                 raise PermissionError
             return scandir(path)
 
@@ -629,7 +763,8 @@ class AgentTests(unittest.TestCase):
         for local in (False, True):
             if local:
                 self.put("src/.gitignore", "blocked/\n")
-            with patch("diditsearch.explain._OUTPUT_LIMIT", 180):
+            # Allow both scan statistics blocks, then cut off the inventory.
+            with patch("diditsearch.explain._OUTPUT_LIMIT", 500):
                 result = self.check("matched", 1, "report_match", "src", "*.py", complete=False)
             self.assertEqual(result["matching_paths"], ["src/a.py"])
 
@@ -672,7 +807,7 @@ class AgentTests(unittest.TestCase):
         for i in range(12):
             self.put(f"{path}/f{i}.py", "other" if i else "needle")
         self.put(f"{path}/README.md")
-        with patch("diditsearch.explain._OUTPUT_LIMIT", 1650):
+        with patch("diditsearch.explain._OUTPUT_LIMIT", 2000):
             result = self.check("matched", 12, "report_match", path, "*.py")
         self.assertEqual(result["matching_paths"], [f"{path}/f0.py"])
 
@@ -698,7 +833,7 @@ class AgentTests(unittest.TestCase):
         self.put("src/caller.py")
         for i in range(24):
             self.put(f"src/cache-generated-directory-with-a-long-name-{i:02}/caller.py", "decoy")
-        with patch("diditsearch.explain._ARG_LIMIT", 1200), patch("diditsearch.explain._OUTPUT_LIMIT", 180):
+        with patch("diditsearch.explain._ARG_LIMIT", 1200), patch("diditsearch.explain._OUTPUT_LIMIT", 500):
             result = self.check("matched", 1, "report_match", "src", "caller.py", complete=False)
         self.assertEqual(result["matching_paths"], ["src/caller.py"])
 
@@ -755,7 +890,7 @@ class AgentTests(unittest.TestCase):
               patch("diditsearch.explain._ARG_LIMIT", 1200), patch("diditsearch.explain._PROCESS_LIMIT", 12)):
             result = self.check("matched", 25, "report_match", "src", "*")
         self.assertEqual(result["matching_paths"], [caller])
-        [filters] = [c.kwargs["config"] for c in run.call_args_list if "config" in c.kwargs]
+        [filters] = [c.kwargs["config"] for c in run.call_args_list if c.kwargs.get("config")]
         self.assertFalse(filters.exists())
 
     @unittest.skipIf(os.name == "nt", "Windows disallows newlines in filenames")
@@ -804,12 +939,46 @@ class AgentTests(unittest.TestCase):
         self.enterContext(patch("diditsearch.explain._ARG_LIMIT", 1200))
         self.enterContext(patch("diditsearch.explain._GLOB_LIMIT", 1500))
 
+    def test_large_non_ascii_miss(self):
+        self.large_files("plain text")
+        result = diagnose_search(self.root, "café")
+        self.assertEqual((result["status"], result["files_searched"]), ("no_match", 512))
+        self.assertTrue(result["coverage_complete"])
+        with patch("diditsearch.explain.TemporaryDirectory", side_effect=PermissionError) as config:
+            self.assertEqual(diagnose_search(self.root, "café"), result)
+            config.assert_called_once()
+
+    def test_encoding_check_counts_files_replaced_by_directories(self):
+        run = _Ripgrep.run
+
+        def replace(rg, cwd, *args, **kwargs):
+            if "--invert-match" in args:
+                self.assertEqual(kwargs.get("config") is not None, use_config)
+                last.unlink()
+                last.mkdir()
+            return run(rg, cwd, *args, **kwargs)
+
+        for use_config in (False, True):
+            last = self.large_files("café") if use_config else self.put("last.go", "café")
+            with self.subTest(config=use_config), patch.object(_Ripgrep, "run", replace):
+                self.assertEqual(diagnose_search(self.root, "café")["status"], "matched")
+                self.assertTrue(last.is_file())
+                report = diagnose_search(self.root, "中")
+                self.assertTrue(last.is_dir())
+                self.assertEqual(report["status"], "partial")
+                self.assertFalse(report["coverage_complete"])
+                self.assertIn("encoding could not be checked", report["summary"])
+                self.assertEqual(report["next_step"], {"action": "narrow_scope"})
+            if last.is_dir():
+                last.rmdir()
+
     def test_config_encoding_check_distinguishes_invalid_text_from_missing_stats(self):
         self.put("a.txt").write_bytes(b"caf\xe9")
         self.enterContext(patch("diditsearch.explain._LARGE_TREE", 1))
         result = diagnose_search(self.root, "café")
         self.assertEqual(result["next_step"], {"action": "review_encoding", "requires_approval": True})
         self.assertIn("invalid UTF-8", result["summary"])
+        self.assertIn("Ask before retrying", result["summary"])
         run = _Ripgrep.run
 
         def omit_stats(rg, cwd, *args, **kwargs):
@@ -867,6 +1036,31 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(result["matching_paths"], ["inner/a", "inner/" + last])
         self.assertFalse(any(last in call.args[0] for call in prune.call_args_list))
 
+    def test_outer_short_group_keeps_hit_once_across_retries(self):
+        self.outer_scope()
+        self.put("inner/a", "")
+        self.put("inner/b")
+        last = self.put("inner/c", "")
+        run = _Ripgrep.run
+
+        def short_group(rg, cwd, *args, **kwargs):
+            if "--fixed-strings" not in args or len(args[args.index("--") + 1:]) == 1:
+                return run(rg, cwd, *args, **kwargs)
+            last.unlink()
+            last.mkdir()
+            try:
+                return run(rg, cwd, *args, **kwargs)
+            finally:
+                last.rmdir()
+                last.touch()
+
+        for limit, searched in ((10, None), (64, 3)):
+            with (patch.object(_Ripgrep, "run", short_group),
+                  patch("diditsearch.explain._PROCESS_LIMIT", limit)):
+                result = self.check("matched", searched, "report_match", "inner", complete=False)
+                self.assertEqual(result["matching_files"], 1)
+                self.assertEqual(result["matching_paths"], ["inner/b"])
+
     def test_outer_retries_failed_groups_in_order(self):
         self.outer_scope()
         for name in "abc":
@@ -875,11 +1069,13 @@ class AgentTests(unittest.TestCase):
 
         def fail_group(rg, cwd, *args, **kwargs):
             if phase in args and len(args[args.index("--") + 1:]) > 1:
+                if phase == "--fixed-strings":
+                    raise OSError("reader failed")
                 return 2, b"", b"unreadable"
             return run(rg, cwd, *args, **kwargs)
 
         with patch.object(_Ripgrep, "run", fail_group):
-            for phase in ("--files-without-match", "--files-with-matches"):
+            for phase in ("--files-without-match", "--files-with-matches", "--fixed-strings"):
                 with self.subTest(phase=phase):
                     result = self.check("matched", 3, "report_match", "inner", complete=False)
                     self.assertEqual(result["matching_paths"], ["inner/a", "inner/b", "inner/c"])
