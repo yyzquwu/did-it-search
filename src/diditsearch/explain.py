@@ -22,6 +22,7 @@ _cancel_search = ContextVar[Event | None]("cancel_search", default=None)
 _OUTPUT_LIMIT = 4 * 1024 * 1024
 _PROCESS_LIMIT = 64
 _PROBE_SECONDS = 0.25
+_CANDIDATE_LIMIT = 8
 _ARG_LIMIT = 24_000
 _GLOB_LIMIT = 1024 * 1024
 _METADATA = ("--iglob" if os.name == "nt" else "--glob", "!**/.git")
@@ -215,7 +216,7 @@ class _Ripgrep:
                     out.write(f"--glob={glob}\n")
             return self.run(cwd, *flags, config=config)
 
-    def run(self, cwd, *args, config=None):
+    def run(self, cwd, *args, config=None, candidate=None):
         self.remaining()
         if not self.runs:
             raise _Limit("Search exceeded its ripgrep process limit.")
@@ -232,7 +233,10 @@ class _Ripgrep:
             command = tuple(arg for arg in command if arg != "--no-config")
             env = dict(os.environ, RIPGREP_CONFIG_PATH=str(config))
         self.runs -= 1
-        budget = self.left
+        # Reserve output for verification while the candidate reader is live.
+        budget = self.left if candidate is None else self.left // 2
+        if candidate is not None:
+            self.left -= budget
         out, err = bytearray(), bytearray()
         with subprocess.Popen((*command, *args), cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
@@ -251,7 +255,15 @@ class _Ripgrep:
             def read(pipe, dst, limit):
                 try:
                     with pipe:
-                        dst.extend(pipe.read(limit + 1))
+                        if candidate is None or dst is err:
+                            dst.extend(pipe.read(limit + 1))
+                        else:
+                            for _ in range(_CANDIDATE_LIMIT):
+                                line = pipe.readline(limit + 1 - len(dst))
+                                dst.extend(line)
+                                if not line.endswith(b"\n"):
+                                    break
+                                finished.put(line[:-1])
                 except BaseException as exc:
                     finished.put(exc)
                 else:
@@ -262,14 +274,24 @@ class _Ripgrep:
                 # busy buffered stream in Popen.__exit__ would block again.
                 stdout, stderr = proc.stdout, proc.stderr
                 proc.stdout = proc.stderr = None
-                Thread(target=read, args=(stdout, out, self.left), daemon=True).start()
-                Thread(target=read, args=(stderr, err, min(8192, self.left)), daemon=True).start()
+                Thread(target=read, args=(stdout, out, budget), daemon=True).start()
+                Thread(target=read, args=(stderr, err, min(8192, budget)), daemon=True).start()
                 # React to either pipe without waiting for the other to close.
-                for _ in range(2):
-                    error = wait(finished.get)
-                    if error is not None:
-                        raise error
-                    if len(out) + len(err) > self.left or len(err) > 8192:
+                pending = 2
+                seen = 0
+                while pending:
+                    item = wait(finished.get)
+                    if isinstance(item, bytes):
+                        seen += 1
+                        if candidate(item):
+                            break
+                        if seen == _CANDIDATE_LIMIT:
+                            raise _Limit("Candidate limit reached.")
+                        continue
+                    if item is not None:
+                        raise item
+                    pending -= 1
+                    if len(out) + len(err) > budget or len(err) > 8192:
                         break
                 else:
                     wait(proc.wait)
@@ -279,8 +301,10 @@ class _Ripgrep:
                         from .runner import _kill_windows_tree
                         _kill_windows_tree(proc)
                     proc.kill()
+            if candidate is not None:
+                self.left += budget
             self.left -= len(out) + len(err)
-            if self.left < 0 or len(err) > 8192:
+            if len(out) + len(err) > budget or len(err) > 8192:
                 raise _OutputLimit(out, budget)
             return proc.returncode, out, err
 
@@ -769,7 +793,7 @@ def _hit_without_glob(rg, root, outer, target, eligible, literal, limit, listing
                     visible.add(path)
                 else:
                     hidden.add(path)
-            if _first_hit(rg, target, visible, literal, limit, by_folder=False):
+            if _first_hit(rg, target, visible, literal, limit):
                 return True
         if not hidden:
             return False
@@ -781,49 +805,69 @@ def _hit_without_glob(rg, root, outer, target, eligible, literal, limit, listing
     visible.difference_update(eligible)
     if outer is not None:
         visible = _restricted(rg, outer, target, visible, "--hidden", "--no-ignore-vcs")
-    return _first_hit(rg, target, visible, literal, limit, by_folder=False) is not None
+    return _first_hit(rg, target, visible, literal, limit)
 
 
-def _top_folder(name):
-    # Search each sibling tree in one process, even with many nested folders.
-    parts = Path(name).parts
-    return parts[0] if len(parts) > 1 else "."
-
-
-def _first_hit(rg, base, files, literal, limit, *, by_folder):
+def _first_hit(rg, base, files, literal, limit):
     for batch in _batches(files, base, limit):
         paths, _, clean = _classify(rg, base, batch, False)
         if not clean or rg.scan_incomplete:
             raise _Incomplete("Incomplete binary check.")
-        if not paths:
-            continue
-        # A quiet scan reports no names. Group by folder only when a retry needs one.
-        groups = groupby(paths, _top_folder) if by_folder else [(".", paths)]
-        for folder, names in groups:
-            code, _, err = _run_scan(rg, base, ("--quiet", *literal), names, False)
+        if paths:
+            code, _, err = _run_scan(rg, base, ("--quiet", *literal), paths, False)
             rg.remaining()
             if err or code not in (0, 1):
                 raise _Incomplete("Incomplete literal check.")
             if code == 0:
-                return Path(folder)
-    return None
+                return True
+    return False
 
 
 def _hit_outside_path(rg, workspace, target, glob, literal, limit):
     rg.remaining()
-    # An empty initial scope may have left the Git metadata cache cold.
     if workspace != workspace.parent:
         rg.metadata.setdefault(str(workspace.parent), False)
     rg.left = min(rg.left, 128 * 1024)
     positive = bool(glob and not glob.startswith(("!", "#")))
-    files, _ = _workspace_paths(rg, workspace, None, workspace, positive, glob)
-    files = {p for p in files if not p.is_relative_to(target)}
-    if positive:
-        files, pending = _positive_files(rg, workspace, files, glob)
-        if pending:
-            recovered, _ = _workspace_paths(rg, workspace, None, workspace, False, glob, pending)
-            files.update(recovered & pending)
-    return _first_hit(rg, workspace, files, literal, limit, by_folder=True)
+    selection = ("--glob", glob) if glob else ()
+    flags = selection
+    # Unlike a positive --glob, a filename type still honors ignores.
+    if positive and "/" not in glob:
+        flags = ("--type-add", "probe:" + glob, "--type", "probe")
+    exclude = "!/" + "/".join(map(_literal_glob, target.relative_to(workspace).parts))
+    folder = None
+
+    def verify(raw):
+        nonlocal folder
+        # rg flushes newline records immediately but buffers NULs. A filename
+        # can contain newlines, so verify even the literal on the exact path.
+        rel = Path(os.fsdecode(raw))
+        if rel.anchor or ".." in rel.parts or not rel.name or any(p.casefold() == ".git" for p in rel.parts):
+            return False
+        path = workspace / rel
+        if path.is_relative_to(target):
+            return False
+        try:
+            if _path(path) != path or not path.is_file():
+                return False
+        except (OSError, ValueError):
+            return False
+        filters = tuple(_prune(rel.parts))
+        if positive and path not in _files(rg, workspace, "--no-require-git", "--hidden", *filters):
+            return False
+        if path not in _files(rg, workspace, "--no-require-git", *selection, *filters):
+            return False
+        if not _first_hit(rg, workspace, {path}, literal, limit):
+            return False
+        folder = rel.parent
+        return True
+
+    code, _, err = rg.run(workspace, "--no-require-git", "--threads=8", "--line-buffered",
+                          "--files-with-matches", "--no-mmap", *literal, *flags, "--glob", exclude,
+                          *_METADATA, "--", ".", candidate=verify)
+    if folder is None and (code not in (0, 1) or err):
+        raise _Incomplete("Incomplete workspace search.")
+    return folder
 
 
 def _inventory(rg, target, suffix, known, *, hidden=False):
@@ -977,7 +1021,7 @@ def explain(pattern, path=".", glob=None, *, timeout=5.0) -> ExplainReport:
     match and search count are known. Optional rule attribution does not affect it.
 
     One deadline covers all phases, with a shared 4 MiB ripgrep output budget and
-    at most 64 serial process invocations. Coverage describes the files observed
+    at most 64 process invocations. Coverage describes the files observed
     during the search, which can change while the search is running.
     """
     return _explain(pattern, path, glob, timeout=timeout, executable=_rg_path())

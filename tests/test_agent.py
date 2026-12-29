@@ -402,13 +402,62 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(miss["matching_paths"], [])
         self.assertEqual(miss["matching_files"], 0)
         self.assertIn("Match found outside this path.", miss["summary"])
-        self.assertEqual(miss["next_step"], dict(action="review_path", path="packages", glob="*.py",
+        self.assertEqual(miss["next_step"], dict(action="review_path", path="packages/sub", glob="*.py",
                                                  requires_approval=True))
-        self.check("matched", 1, "report_match", "packages", "*.py")
+        self.check("matched", 1, "report_match", "packages/sub", "*.py")
         self.put("docs/read.txt")
         self.check("no_match", 1, "review_glob", "docs", "*.py")
         self.put("docs/read.py", "Needle")
         self.check("no_match", 1, "retry_ignore_case", "docs", "*.py")
+
+    def test_outside_path_miss_needs_one_process_and_no_workspace_listing(self):
+        self.put("docs/read", "other")
+        self.put("pkg/source", "unrelated")
+        with patch.object(_Ripgrep, "run", autospec=True, side_effect=_Ripgrep.run) as run:
+            miss = self.check("no_match", 1, "report_scoped_miss", "docs")
+        self.assertEqual(miss["summary"], "No match in the 1 text file searched.")
+        args = [call.args for call in run.call_args_list]
+        case = next(i for i, cmd in enumerate(args) if "--ignore-case" in cmd)
+        self.assertEqual(len(args), case + 2)
+        self.assertIn("--files-with-matches", args[-1])
+        self.assertIn("!/docs", args[-1])
+
+    def test_outside_path_stream_stops_on_verified_candidate(self):
+        self.put("docs/read", "other")
+        self.put("pkg/source")
+        self.put("fake/data", "unrelated")
+        self.put("bin/data", "needle\0")
+        self.put("skip/data")
+        self.put(".ignore", "skip/\n")
+        popen = subprocess.Popen
+        probes = []
+
+        def stream(command, **kwargs):
+            if "--line-buffered" in command:
+                # A newline in a name can split a record. Never trust the pieces.
+                output = b"../escape\nfake/data\nbin/data\nskip/data\npkg/source\n"
+                script = f"import sys,time; sys.stdout.buffer.write({output!r}); sys.stdout.flush(); time.sleep(5)"
+                proc = popen([sys.executable, "-c", script], **kwargs)
+                probes.append(proc)
+                return proc
+            return popen(command, **kwargs)
+
+        with patch("subprocess.Popen", stream):
+            result = self.check("no_match", 1, "review_path", "docs")
+        self.assertEqual(result["next_step"]["path"], "pkg")
+        self.assertEqual(len(probes), 1)
+        self.assertIsNotNone(probes[0].returncode)
+        self.assertNotEqual(probes[0].returncode, 0)
+
+    def test_outside_path_candidate_limit(self):
+        self.put("docs/read", "other")
+        self.put("archive/HEAD", "ref: refs/heads/main")
+        for name in ("config", "objects/obj", "refs/ref"):
+            self.put("archive/" + name)
+        with patch("diditsearch.explain._CANDIDATE_LIMIT", 2):
+            miss = self.check("no_match", 1, "report_scoped_miss", "docs")
+        self.assertIn("Check outside this path incomplete.", miss["summary"])
+        self.assertNotIn("archive", json.dumps(miss))
 
     def test_outside_path_requires_workspace_text_hit(self):
         self.put("docs/read.py", "other")
@@ -417,6 +466,10 @@ class AgentTests(unittest.TestCase):
         for name in ("pkg/skip.py", ".cache/file.py", "other.txt", "pkg/.git/data.py"):
             self.put(name)
         self.put("data.py", "needle\0")
+        self.check("no_match", 1, "report_scoped_miss", "docs", "*.py")
+        self.put("archive/HEAD", "ref: refs/heads/main")
+        for name in ("config", "objects/obj", "refs/ref", "secret.py"):
+            self.put("archive/" + name)
         self.check("no_match", 1, "report_scoped_miss", "docs", "*.py")
         self.put("pkg/lib.py", "Needle")
         self.check("no_match", 1, "report_scoped_miss", "docs", "*.py")
@@ -1344,8 +1397,9 @@ class AgentTests(unittest.TestCase):
             result = diagnose_search(self.root, "é", "inner")
         self.assertTrue(result["coverage_complete"])
         first_probe = next(i for i, args in enumerate(calls) if "--ignore-case" in args)
-        # Only the final workspace listing follows the quiet case probes.
-        self.assertIn("--files", calls[-1])
+        # Only the streaming workspace search follows the quiet case probes.
+        self.assertIn("--files-with-matches", calls[-1])
+        self.assertIn("!/inner", calls[-1])
         self.assertGreater(len(calls) - 1, first_probe)
         self.assertTrue(all("--quiet" in args and "--ignore-case" in args for args in calls[first_probe:-1]))
         exact = calls[:first_probe]
