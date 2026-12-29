@@ -198,6 +198,7 @@ class AgentTests(unittest.TestCase):
 
     def test_unsupported_ripgrep_on_failed_listing(self):
         for failure, version in (
+            ((1, b"", b"error: Found argument '--no-config'"), "0.7.1"),
             ((1, b"", b"error: Found argument '--no-require-git'"), "0.10.0"),
             ((2, b"", b"error: Found argument '--no-require-git'"), "11.0.2"),
             ((0, b"", b"private/commondir: No such file or directory"), "12.0.0"),
@@ -217,10 +218,39 @@ class AgentTests(unittest.TestCase):
     def test_listing_failure_requires_verified_old_version(self):
         for banner in (b"ripgrep 12.0.1", b"ripgrep 11.0.private", b"private"):
             with self.subTest(banner=banner), patch.object(_Ripgrep, "run", side_effect=[
-                (2, b"", b"private"), (0, banner, b"")
+                (2, b"", b"error: Found argument '--no-require-git'"), (0, banner, b"")
             ]):
                 result = self.check("partial", None, "narrow_scope", complete=False)
                 self.assertNotIn("private", json.dumps(result))
+
+    def test_unreadable_ignored_directory_preserves_hit_on_old_ripgrep(self):
+        self.put("visible.txt")
+        self.put(".ignore", "ignored/\n")
+        self.put("ignored/other.txt")
+        original = _Ripgrep.run
+
+        def run(rg, cwd, *args, **kwargs):
+            if args == ("--version",):
+                return 0, b"ripgrep 12.0.0", b""
+            if "--files" in args and "--no-ignore" in args:
+                return 2, b"visible.txt\0", diagnostic
+            return original(rg, cwd, *args, **kwargs)
+
+        for diagnostic, probe in (
+            (b"./ignored: Permission denied (os error 13)", False),
+            (b"error: Found argument '--other'", False),
+            (b".git/commondir: No such file or directory\n./ignored: Permission denied", False),
+            (b"./ignored/commondir: Permission denied (os error 13)", False),
+            (b".git/commondir: No such file or directory (os error 2)", True),
+        ):
+            with self.subTest(diagnostic=diagnostic), patch.object(_Ripgrep, "run", autospec=True,
+                                                                  side_effect=run) as calls:
+                result = self.check("matched", 1, "report_match", complete=False)
+                self.assertEqual(result["matching_paths"], ["visible.txt"])
+                report = explain("needle", self.root)
+                self.assertEqual(report["status"], "matched")
+                self.assertFalse(report["coverage_complete"])
+                self.assertEqual(any("--version" in c.args for c in calls.call_args_list), probe)
 
     def test_missing_executable(self):
         with patch("diditsearch.agent._rg_path", return_value=None):

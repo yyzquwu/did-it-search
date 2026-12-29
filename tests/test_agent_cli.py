@@ -58,14 +58,10 @@ class AgentCliTests(unittest.TestCase):
             self.assertIn("search a narrower path", description)
         description = tools[0]["description"]
         self.assertLessEqual(len(description), 920)
-        first = description.split(".", 1)[0]
-        self.assertTrue(first.startswith("Call diagnose_search"))
-        self.assertIn("rg exit 1 with no output is a normal miss", first)
-        self.assertIn("before claiming", first)
-        self.assertIn("literal in pattern", description)
-        self.assertIn("path in path and glob in glob", description)
-        self.assertIn("If no glob was used, omit glob", description)
-        self.assertIn("skipped file may contain the text", description)
+        self.assertIn("absence does not mean every skipped name is listed", description)
+        self.assertIn("matching_files counts distinct matching file paths", description)
+        self.assertIn("Hard links count separately", description)
+        self.assertIn("lower bound when coverage_complete is false", description)
         self.assertIn("sampled skipped paths", tools[0]["description"])
         self.assertIn("A miss only applies to searched text.", tools[0]["description"])
         self.assertIn("coverage_complete=true and files_searched>0", tools[0]["description"])

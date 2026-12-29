@@ -58,7 +58,7 @@ class CliTests(unittest.TestCase):
                 '#!/bin/sh\n'
                 'case "$*" in\n'
                 '  --version) echo "ripgrep 11.0.2" ;;\n'
-                '  *--no-require-git*) echo "unknown flag" >&2; exit 2 ;;\n'
+                '  *--no-require-git*) echo "error: Found argument \'--no-require-git\'" >&2; exit 2 ;;\n'
                 '  *) exit 1 ;;\n'
                 'esac\n'
             )

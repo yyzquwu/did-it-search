@@ -77,12 +77,12 @@ class _Matches:
         self.paths = nsmallest(_EXAMPLE_LIMIT, chain(self.paths, (base / p for p in hits)))
 
 
-class _UnsupportedRipgrep(ValueError):
-    """Only verified version numbers may be included in the agent diagnostic."""
-
-
 class _Incomplete(Exception):
     pass
+
+
+class _UnsupportedRipgrep(_Incomplete):
+    """An incompatible listing cannot invalidate a previously verified hit."""
 
 
 class _Limit(_Incomplete):
@@ -339,8 +339,17 @@ def _names(output):
     return {Path(name) for name in os.fsdecode(bytes(output)).split("\0") if name}
 
 
-def _check_ripgrep_version(rg, cwd):
-    # Only probe failures. Use the same executable and remaining budgets.
+def _check_ripgrep_version(rg, cwd, err):
+    # Older releases reject these options. 12.0.0 warns on separate Git
+    # directories without commondir. Preserve unrelated and mixed I/O errors.
+    rejected = err.startswith((b"error: Found argument '--no-require-git'",
+                               b"error: Found argument '--no-config'"))
+    missing = rb".*[\\/]commondir: No such file or directory(?: \(os error 2\))?"
+    if not err or b"Permission denied" in err:
+        return
+    if not rejected and not all(re.fullmatch(missing, line) for line in err.splitlines()):
+        return
+    # Use the same executable and remaining budgets.
     try:
         code, out, _ = rg.run(cwd, "--version")
     except (OSError, _Incomplete):
@@ -360,10 +369,7 @@ def _files(rg, cwd, *args, paths=(".",)):
             _IGNORE_WARNING.fullmatch(line) for line in err.splitlines()
         ):
             raise _IgnoreParseError(message)
-        # Older releases reject --no-require-git. 12.0.0 also warns about
-        # a missing commondir for separate Git directories even on exit 0.
-        if code not in (0, 1) or err.startswith(b"error: Found argument") or b"commondir" in err:
-            _check_ripgrep_version(rg, cwd)
+        _check_ripgrep_version(rg, cwd, err)
         raise _Incomplete(message)
     files = (cwd / name for name in os.fsdecode(bytes(out)).split("\0") if name)
     return {p for p in files if not rg.in_metadata(os.path.dirname(p))}
@@ -1189,6 +1195,10 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         detail = "The search scope changed during the search." + _skip_note(ignored, hidden, binary)
         return _result("matched" if matched else "partial", detail, count, skipped_paths=examples)
     except _Incomplete as exc:
+        if isinstance(exc, _UnsupportedRipgrep) and not matched:
+            if matches is not None:
+                matches.ripgrep_error = str(exc)
+            return _result("error", str(exc), skipped_paths=examples)
         _record_incomplete(matches, exc)
         detail = f"Found a literal match. {exc}" if matched else str(exc)
         return _result("matched" if matched else "partial", detail + _skip_note(ignored, hidden, binary), count,
@@ -1197,8 +1207,6 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         status = "matched" if matched else "partial" if count is not None else "error"
         return _result(status, str(exc) + _skip_note(ignored, hidden, binary), count, skipped_paths=examples)
     except (ValueError, TypeError) as exc:
-        if matches is not None and isinstance(exc, _UnsupportedRipgrep):
-            matches.ripgrep_error = str(exc)
         return _result("error", str(exc), skipped_paths=examples)
 
     if cli_counts is not None and not extra_detail:

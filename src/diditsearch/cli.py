@@ -81,7 +81,7 @@ def _demo(cases) -> None:
         if raw.returncode != 1 or raw.stdout or raw.stderr:
             # Releases predating --no-config fail before the diagnostic search.
             try:
-                _check_ripgrep_version(_Ripgrep(time.monotonic() + timeout, exe), case.root)
+                _check_ripgrep_version(_Ripgrep(time.monotonic() + timeout, exe), case.root, raw.stderr)
             except _UnsupportedRipgrep as exc:
                 raise SystemExit(str(exc)) from None
             raise ValueError("The demo search did not produce the expected empty result.")
