@@ -18,6 +18,7 @@ from typing import Literal, TypedDict
 
 _OUTPUT_LIMIT = 4 * 1024 * 1024
 _PROCESS_LIMIT = 64
+_CASE_PROBE_SECONDS = 0.25
 _ARG_LIMIT = 24_000
 _GLOB_LIMIT = 1024 * 1024
 _METADATA = ("--iglob" if os.name == "nt" else "--glob", "!**/.git")
@@ -905,7 +906,10 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         # Unicode simple case folding includes long s and the Kelvin sign.
         check_utf8 = not pattern.isascii() or (ignore_case and any(c in "sSkK" for c in pattern))
         text_names = []
-        probe_case = matches is not None and not ignore_case and pattern.lower() != pattern.upper()
+        # Ripgrep may know newer Unicode case pairs than this Python.
+        probe_case = matches is not None and not ignore_case and (
+            not pattern.isascii() or pattern.lower() != pattern.upper()
+        )
         case_batches = []
         filter_reason = None
         used_fallback = False
@@ -1151,6 +1155,8 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
     # Replay only verified text batches after all required work. A quiet hit
     # needs no filenames or stats and never contributes to the exact counts.
     if case_batches and not matched and not extra_detail:
+        # This is the final scan. Share one shorter deadline across all batches.
+        rg.deadline = min(rg.deadline, time.monotonic() + _CASE_PROBE_SECONDS)
         try:
             for paths, config in case_batches:
                 # No ordered output is needed for this existence check.

@@ -2,6 +2,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import unittest
 from contextlib import chdir
 from pathlib import Path
@@ -307,6 +308,31 @@ class AgentTests(unittest.TestCase):
             self.put("bad").write_bytes(b"\xff")
             self.check("partial", 2, "review_encoding", pattern="café", complete=False)
             self.check("no_match", 2, "report_scoped_miss", pattern="SKIP")
+
+    def test_case_hint_uses_ripgrep_even_for_new_unicode_letters(self):
+        self.put("sample", "\u1c8a")
+        if not diagnose_search(self.root, "\u1c89", ignore_case=True)["matching_files"]:
+            self.skipTest("Installed ripgrep predates this Cyrillic case pair")
+        self.check("no_match", 1, "retry_ignore_case", pattern="\u1c89")
+
+    def test_case_probe_timeout_stops_process_and_preserves_exact_reply(self):
+        self.put("sample", "TARGET")
+        expected = diagnose_search(self.root, "123")
+        popen = subprocess.Popen
+        probes = []
+
+        def slow_probe(command, **kwargs):
+            if "--ignore-case" in command:
+                process = popen([sys.executable, "-c", "import time; time.sleep(2)"], **kwargs)
+                probes.append(process)
+                return process
+            return popen(command, **kwargs)
+
+        with patch("subprocess.Popen", slow_probe):
+            self.assertEqual(diagnose_search(self.root, "target"), expected)
+        self.assertEqual(len(probes), 1)
+        self.assertIsNotNone(probes[0].returncode)
+        self.assertNotEqual(probes[0].returncode, 0)
 
     def test_optional_case_probe_respects_budget_and_exact_hits(self):
         self.put("sample", "TARGET")
