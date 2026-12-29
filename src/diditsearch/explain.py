@@ -21,8 +21,7 @@ _PROCESS_LIMIT = 64
 _ARG_LIMIT = 24_000
 _GLOB_LIMIT = 1024 * 1024
 _METADATA = ("--iglob" if os.name == "nt" else "--glob", "!**/.git")
-_RULE_NAMES = (".rgignore", ".ignore", ".gitignore")
-_IGNORE_MARKERS = (*_RULE_NAMES, ".git")
+_IGNORE_MARKERS = (".rgignore", ".ignore", ".gitignore", ".git")
 _CONTROL_NAMES = set(map(Path, _IGNORE_MARKERS))
 _IS_RESERVED = getattr(os.path, "isreserved", lambda name: Path(name).is_reserved())
 _LIST = ("--files", "--null")
@@ -60,7 +59,6 @@ class ExplainReport(TypedDict):
 class _Matches:
     def __init__(self):
         self.ignore_parse_error = False
-        self.rule_note = None
         self.encoding_note = None
         self.limit = None
         self.skipped_counts = {}
@@ -476,43 +474,6 @@ def _parents(target, files):
     return parents
 
 
-def _existing_rules(parents, remaining):
-    # Avoid constructing Paths and raising FileNotFoundError for every absent rule.
-    for parent in parents:
-        remaining()
-        prefix = os.path.join(str(parent), "")
-        for name in _RULE_NAMES:
-            path = prefix + name
-            if os.access(path, os.F_OK):
-                yield Path(path)
-
-
-def _unreadable_rule(files, base, root, outer, rules, remaining):
-    # rg silently skips unreadable rules. Reuse the hidden inventory unless
-    # a glob filtered out rule names. Also check ancestors above the start.
-    from .evidence_rules import _regular, _stat
-
-    if not files:
-        return None
-    parents = None
-    if rules is None:
-        parents = _parents(base, files)
-        rules = _existing_rules(parents, remaining)
-    ancestors = (parent / name for parent in base.parents if parent.is_relative_to(outer or root)
-                 for name in _RULE_NAMES if name != ".gitignore" or parent.is_relative_to(root))
-    for rule in chain(ancestors, rules):
-        remaining()
-        if not _regular(_stat(rule), stat.S_ISREG) or os.access(rule, os.R_OK):
-            continue
-        # The inventory also covers excluded subtrees with no searched files.
-        if not base.is_relative_to(rule.parent):
-            if parents is None:
-                parents = _parents(base, files)
-            if rule.parent not in parents:
-                continue
-        return f"Cannot read {rule.name} rules."
-
-
 def _suffix(glob):
     return glob[1:] if glob and re.fullmatch(r"\*\.[a-zA-Z0-9_]+", glob) else None
 
@@ -700,7 +661,7 @@ def _classify(rg, base, batch, use_config):
     return paths, excluded, clean and verified
 
 
-def _inventory(rg, target, suffix, known, *, hidden=False, rules=None):
+def _inventory(rg, target, suffix, known, *, hidden=False):
     # Count only additional names. Hidden exclusions have their own allowance
     # and are collected after the visible verdict and examples are known.
     files = set()
@@ -724,10 +685,7 @@ def _inventory(rg, target, suffix, known, *, hidden=False, rules=None):
                     continue
                 if entry.is_dir(follow_symlinks=False):
                     stack.append(entry.path)
-                    continue
-                if rules is not None and os.path.normcase(entry.name) in _RULE_NAMES:
-                    rules.append(Path(entry.path))
-                if (not suffix or included) and entry.is_file(follow_symlinks=False):
+                elif (not suffix or included) and entry.is_file(follow_symlinks=False):
                     if entry.path in known_names or rg.in_metadata(parent):
                         continue
                     left -= len(os.fsencode(entry.path)) - prefix + 2
@@ -1100,20 +1058,15 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         skipped = dict.fromkeys(selected - eligible, "ignored")
         ignored = len(skipped)
         # The search verdict is known. Extra evidence can use only the remaining budget.
-        rule_note = None
         extra_detail = ""
         try:
-            rules = None
             examples = _sample(base, selected, skipped, binaries, rg.remaining)
             if directory:
                 if compact:
-                    rules = []
-                    inventory = _inventory(rg, target, suffix, selected, hidden=True, rules=rules)
+                    inventory = _inventory(rg, target, suffix, selected, hidden=True)
                 else:
                     inventory = _files(rg, target, "--no-ignore", "--hidden", *glob_args)
                 all_selected = inventory | selected
-                if not compact and glob is None:
-                    rules = (p for p in all_selected if os.path.normcase(p.name) in _RULE_NAMES)
                 hidden_paths = {p for p in all_selected - selected if Path(p.name) not in _CONTROL_NAMES}
                 if hidden_paths:
                     # A local rule can unhide a name below a workspace exclusion.
@@ -1129,7 +1082,6 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                 hidden = len(hidden_paths)
             elif not selected and Path(target.name) not in _CONTROL_NAMES:
                 examples = [_skip(base, target, "excluded")]
-            rule_note = _unreadable_rule(eligible, base, root, outer, rules, rg.remaining)
             rg.remaining()
         except (_Incomplete, OSError) as exc:
             _record_incomplete(matches, exc)
@@ -1185,10 +1137,6 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
             extra_detail = " " + encoding_note
             if matches is not None:
                 matches.encoding_note = encoding_note
-    if rule_note:
-        extra_detail += " " + rule_note
-        if matches is not None:
-            matches.rule_note = rule_note
-    status = "matched" if matched else "partial" if ignored or binary or encoding_note or rule_note else "no_match"
+    status = "matched" if matched else "partial" if ignored or binary or encoding_note else "no_match"
     return _result(status, detail + _skip_note(ignored, hidden, binary) + extra_detail, searched,
                    skipped_paths=examples, coverage_complete=not extra_detail)

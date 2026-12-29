@@ -36,9 +36,6 @@ def _scope(root, path):
 
 
 def _summary(report, matches):
-    if matches.rule_note:
-        verdict = "Match found." if report["status"] == "matched" else "No match found in the searched text."
-        return " ".join(filter(None, (verdict, matches.rule_note, matches.encoding_note or matches.limit)))
     if matches.encoding_note == _INVALID_UTF8:
         return "Some searched text is invalid UTF-8. Ask before retrying with a UTF-8 copy."
     if matches.encoding_note:
@@ -71,7 +68,7 @@ def _next(report, path, glob, skipped, matches, pattern):
         return {"action": action.get(report["detail"], "check_search")}
     if matches.encoding_note == _INVALID_UTF8:
         return {"action": "review_encoding", "requires_approval": True}
-    if matches.ignore_parse_error or matches.rule_note:
+    if matches.ignore_parse_error:
         return {"action": "review_ignore_rules", "requires_approval": True}
     if not report["coverage_complete"]:
         return {"action": "narrow_scope"}
