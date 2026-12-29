@@ -463,6 +463,8 @@ class AgentTests(unittest.TestCase):
             ("_private_name", "other_privateName", "_privateName"),
             ("private_name_", "privateName_other", "privateName_"),
             ("client cafe\u0301", "clientCafe\u0301Backup", "clientCafe\u0301"),
+            ("private_name\u203f", "privateName\u203fBackup", "privateName\u203f"),
+            ("\u200dprivate_name", "other\u200dprivateName", "\u200dprivateName"),
         ):
             with self.subTest(query=query):
                 self.put("sample", f"{decoy}\n")

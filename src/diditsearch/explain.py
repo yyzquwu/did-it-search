@@ -4,10 +4,10 @@ import math
 import os
 import re
 import stat
+import string
 import subprocess
 import sys
 import time
-import unicodedata
 from contextlib import ExitStack
 from contextvars import ContextVar
 from heapq import nsmallest
@@ -751,11 +751,6 @@ _VARIANT_NOTE = "Text found with different spacing, quotes or name style."
 _NAME_BREAK = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|(?<=[^\W_])[_-](?=[^\W_])")
 
 
-def _name_char(char):
-    # Match rg's \w: marks such as a combining accent continue a name too.
-    return char == "_" or char.isalnum() or unicodedata.category(char).startswith("M")
-
-
 def _variant_regex(pattern):
     # Short names and punctuation alone give too many unrelated candidates.
     if len(pattern) > 4096 or sum(c.isalnum() for c in pattern) < 8:
@@ -776,9 +771,11 @@ def _variant_regex(pattern):
     if regex == re.escape(pattern):
         return None
     # A single hyphen joins words. A double dash can start an option.
-    if _name_char(text[0]):
+    # Treat every edge except ASCII punctuation as part of a name.
+    delimiters = string.punctuation.replace("_", "")
+    if text[0] not in delimiters:
         regex = r"(?m:^|[^\w\n-]|(?:^|[^\w\n])-)" + regex
-    if _name_char(text[-1]):
+    if text[-1] not in delimiters:
         regex += r"(?m:$|[^\w\n-]|-(?:$|[^\w\n]))"
     return regex
 
