@@ -10,10 +10,10 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
-RELEASE = "/pypi/did-it-search/0.9.0/json"
+RELEASE = "/pypi/did-it-search/0.10.0/json"
 INDEX = "/simple/did-it-search/"
-WHEEL = "did_it_search-0.9.0-py3-none-any.whl"
-SDIST = "did_it_search-0.9.0.tar.gz"
+WHEEL = "did_it_search-0.10.0-py3-none-any.whl"
+SDIST = "did_it_search-0.10.0.tar.gz"
 FILES = [(WHEEL, "a" * 64), (SDIST, "b" * 64)]
 
 
@@ -127,10 +127,10 @@ class PublishTests(unittest.TestCase):
             for name in (WHEEL, SDIST):
                 with self.subTest(path=path, wrong_digest=name):
                     check([metadata(path, (name, "c" * 64))], "SHA256")
-            for name in ("did_it_search-0.9.0.zip", "did.it.search-0.9.0.tar.gz", WHEEL):
+            for name in ("did_it_search-0.10.0.zip", "did.it.search-0.10.0.tar.gz", WHEEL):
                 with self.subTest(path=path, extra=name):
                     check([metadata(path, *FILES, (name, "c" * 64))], "Unexpected")
             for suffix in (".post1", ".dev1"):
                 with self.subTest(path=path, suffix=suffix):
-                    other = (f"did_it_search-0.9.0{suffix}.tar.gz", "c" * 64)
+                    other = (f"did_it_search-0.10.0{suffix}.tar.gz", "c" * 64)
                     check([metadata(path, *FILES, other)], "Unexpected" if path == RELEASE else None)
