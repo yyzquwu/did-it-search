@@ -41,6 +41,8 @@ _REGEX_SYNTAX = re.compile(r"^\^?\\b(?=\w)|(?<!\\)\\(?:[sb](?!\w)|\()|\.\*")
 
 
 def _summary(report, matches, pattern):
+    if matches.ripgrep_error:
+        return matches.ripgrep_error
     if matches.encoding_note == _INVALID_UTF8:
         return "Some searched text is invalid UTF-8. Ask before retrying with a UTF-8 copy."
     if matches.encoding_note:
@@ -74,6 +76,8 @@ def _next(report, path, glob, skipped, matches, pattern):
     if status == "missing_path":
         return {"action": "check_path"}
     if status == "error":
+        if matches.ripgrep_error:
+            return {"action": "check_ripgrep"}
         action = {"Invalid ripgrep glob.": "check_glob",
                   "ripgrep (rg) must be available on PATH.": "check_ripgrep"}
         return {"action": action.get(report["detail"], "check_search")}

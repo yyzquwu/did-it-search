@@ -189,6 +189,39 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(result["skipped_paths"], [{"path": "safe.txt", "kind": "ignored", "is_dir": False}])
         self.assertNotIn("private", json.dumps(result))
 
+    def test_normal_search_does_not_probe_version(self):
+        self.put("app.py")
+        with patch("diditsearch.explain._check_ripgrep_version") as probe:
+            self.assertEqual(diagnose_search(self.root, "needle")["status"], "matched")
+            self.assertEqual(explain("absent", self.root)["status"], "no_match")
+            probe.assert_not_called()
+
+    def test_unsupported_ripgrep_on_failed_listing(self):
+        for failure, version in (
+            ((1, b"", b"error: Found argument '--no-require-git'"), "0.10.0"),
+            ((2, b"", b"error: Found argument '--no-require-git'"), "11.0.2"),
+            ((0, b"", b"private/commondir: No such file or directory"), "12.0.0"),
+        ):
+            banner = f"ripgrep {version} (rev abc)\nprivate build details".encode()
+            with self.subTest(version=version), patch.object(_Ripgrep, "run", side_effect=[
+                failure, (0, banner, b""), failure, (0, banner, b"")
+            ]) as run:
+                result = diagnose_search(self.root, "needle")
+                self.assertEqual(run.call_args.args[1:], ("--version",))
+                self.assertEqual(result["status"], "error")
+                self.assertEqual(result["next_step"], {"action": "check_ripgrep"})
+                message = f"Found ripgrep {version}. Install ripgrep 12.0.1 or later."
+                self.assertEqual(result["summary"], message)
+                self.assertEqual(explain("needle", self.root)["detail"], message)
+
+    def test_listing_failure_requires_verified_old_version(self):
+        for banner in (b"ripgrep 12.0.1", b"ripgrep 11.0.private", b"private"):
+            with self.subTest(banner=banner), patch.object(_Ripgrep, "run", side_effect=[
+                (2, b"", b"private"), (0, banner, b"")
+            ]):
+                result = self.check("partial", None, "narrow_scope", complete=False)
+                self.assertNotIn("private", json.dumps(result))
+
     def test_missing_executable(self):
         with patch("diditsearch.agent._rg_path", return_value=None):
             result = diagnose_search(self.root, "needle")

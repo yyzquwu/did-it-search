@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from contextlib import chdir, contextmanager
 from importlib.metadata import version
 from pathlib import Path
@@ -65,6 +66,7 @@ def _run_demo(tmp) -> int:
 
 
 def _demo(cases) -> None:
+    from .explain import _check_ripgrep_version, _Ripgrep, _UnsupportedRipgrep
     from .explain_cli import _diagnose, _render, _rg_path, _shell_command
 
     case = next(c for c in cases if c.id == "ignored-caller")
@@ -77,11 +79,18 @@ def _demo(cases) -> None:
     with chdir(case.root):
         raw = subprocess.run([exe, *search], stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
         if raw.returncode != 1 or raw.stdout or raw.stderr:
+            # Releases predating --no-config fail before the diagnostic search.
+            try:
+                _check_ripgrep_version(_Ripgrep(time.monotonic() + timeout, exe), case.root)
+            except _UnsupportedRipgrep as exc:
+                raise SystemExit(str(exc)) from None
             raise ValueError("The demo search did not produce the expected empty result.")
         print("$", _shell_command(["rg", *search]))
         print("exit 1 | stdout: (empty)")
         print(f"\n$ did-it-search explain {pattern} . --timeout {timeout}")
         report, skipped_count = _diagnose(pattern, ".", timeout=timeout, executable=exe)
+        if report["status"] == "error":
+            raise SystemExit(report["detail"])
         _render(report, sys.stdout, skipped_count=skipped_count, display_exe="rg")
         follow_up = report["follow_up_argv"]
         caller = "generated/client.ts"

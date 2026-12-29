@@ -180,7 +180,12 @@ class ExplainCliTests(unittest.TestCase):
         self.assertIsNone(json.loads(run.stdout)["follow_up_argv"])
 
     def test_ignored_file_follow_up_is_opt_in_and_respects_the_requested_path(self):
-        with TemporaryDirectory() as tmp:
+        with TemporaryDirectory() as tmp, TemporaryDirectory() as home, patch.dict(os.environ):
+            # Rule attribution requires a known Git configuration and no global excludes.
+            for key in list(os.environ):
+                if key.upper().startswith("GIT_"):
+                    del os.environ[key]
+            os.environ.update(HOME=home, USERPROFILE=home, XDG_CONFIG_HOME=home)
             root = Path(tmp)
             subprocess.run(["git", "init", "-q", "--template="], cwd=root, check=True)
             (root / ".gitignore").write_bytes(b"/source/-\n")

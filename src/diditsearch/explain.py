@@ -64,6 +64,7 @@ class _Matches:
         self.case_hit = False
         self.glob_hit = False
         self.ignore_parse_error = False
+        self.ripgrep_error = None
         self.encoding_note = None
         self.limit = None
         self.skipped_counts = {}
@@ -74,6 +75,10 @@ class _Matches:
         # Each batch has distinct paths. Hidden candidates are deferred to a separate pass.
         self.count += len(hits)
         self.paths = nsmallest(_EXAMPLE_LIMIT, chain(self.paths, (base / p for p in hits)))
+
+
+class _UnsupportedRipgrep(ValueError):
+    """Only verified version numbers may be included in the agent diagnostic."""
 
 
 class _Incomplete(Exception):
@@ -218,7 +223,8 @@ class _Ripgrep:
                     raise _FilterLimit("Search scope exceeded the command-line size limit.")
                 return self._long_listing(cwd, args)
             raise _Limit("Search scope exceeded the command-line size limit.")
-        command, env = self.command, None
+        command = self.command[:1] if args == ("--version",) else self.command
+        env = None
         if config is not None:
             command = tuple(arg for arg in command if arg != "--no-config")
             env = dict(os.environ, RIPGREP_CONFIG_PATH=str(config))
@@ -333,6 +339,17 @@ def _names(output):
     return {Path(name) for name in os.fsdecode(bytes(output)).split("\0") if name}
 
 
+def _check_ripgrep_version(rg, cwd):
+    # Only probe failures. Use the same executable and remaining budgets.
+    try:
+        code, out, _ = rg.run(cwd, "--version")
+    except (OSError, _Incomplete):
+        return
+    version = re.match(rb"ripgrep ([0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5})(?=\s|$)", out)
+    if code == 0 and version and tuple(map(int, version[1].split(b"."))) < (12, 0, 1):
+        raise _UnsupportedRipgrep(f"Found ripgrep {version[1].decode()}. Install ripgrep 12.0.1 or later.")
+
+
 def _files(rg, cwd, *args, paths=(".",)):
     code, out, err = rg.run(cwd, *_LIST, *args, *_METADATA, "--", *paths)
     if err.startswith((b"error parsing glob", b"rg: error parsing glob")):
@@ -343,6 +360,10 @@ def _files(rg, cwd, *args, paths=(".",)):
             _IGNORE_WARNING.fullmatch(line) for line in err.splitlines()
         ):
             raise _IgnoreParseError(message)
+        # Older releases reject --no-require-git. 12.0.0 also warns about
+        # a missing commondir for separate Git directories even on exit 0.
+        if code not in (0, 1) or err.startswith(b"error: Found argument") or b"commondir" in err:
+            _check_ripgrep_version(rg, cwd)
         raise _Incomplete(message)
     files = (cwd / name for name in os.fsdecode(bytes(out)).split("\0") if name)
     return {p for p in files if not rg.in_metadata(os.path.dirname(p))}
@@ -923,8 +944,8 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         elif explicit and not _has_extension_file(target, glob):
             # A quiet name-only probe can prove a glob empty without printing
             # every unrelated filename. Include hidden and ignored candidates.
-            code, _, err = rg.run(target, *_LIST, "--quiet", "--no-ignore", "--hidden", *glob_args,
-                                 *_METADATA, "--", ".")
+            code, _, err = rg.run(target, *_LIST, "--quiet", "--no-ignore", "--no-require-git",
+                                  "--hidden", *glob_args, *_METADATA, "--", ".")
             if code == 1 and not err:
                 return _result("no_files", "No files were selected by the requested scope.", 0, coverage_complete=True)
         outer = None
@@ -1176,6 +1197,8 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         status = "matched" if matched else "partial" if count is not None else "error"
         return _result(status, str(exc) + _skip_note(ignored, hidden, binary), count, skipped_paths=examples)
     except (ValueError, TypeError) as exc:
+        if matches is not None and isinstance(exc, _UnsupportedRipgrep):
+            matches.ripgrep_error = str(exc)
         return _result("error", str(exc), skipped_paths=examples)
 
     if cli_counts is not None and not extra_detail:
