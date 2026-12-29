@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from diditsearch.agent import diagnose_search
-from diditsearch.explain import _explain, _prune, _Ripgrep, explain
+from diditsearch.explain import _explain, _Limit, _prune, _Ripgrep, explain
 
 
 class SharedExcludeTests(unittest.TestCase):
@@ -50,19 +50,46 @@ class SharedExcludeTests(unittest.TestCase):
         self.assertEqual(result["status"], "no_files")
         self.assertTrue(result["coverage_complete"])
 
-    def test_malformed_shared_rule(self):
-        self.exclude.write_text("[z-a]\n")
-        result = diagnose_search(self.tree, "needle")
-        self.assertEqual(result["next_step"], {"action": "review_ignore_rules", "requires_approval": True})
-        self.assertFalse(result["coverage_complete"])
-        self.assertNotIn("private-admin", json.dumps(result))
-        self.assertNotIn("[z-a]", json.dumps(result))
-        self.assertEqual(result["matching_files"], 1)
-        self.assertEqual(result["files_searched"], 1)
-        for pattern, status in (("needle", "matched"), ("absent", "partial")):
-            report = explain(pattern, self.tree)
-            self.assertEqual((report["status"], report["files_searched"]), (status, 1))
-        self.assertEqual(diagnose_search(self.tree, "absent")["next_step"]["action"], "review_ignore_rules")
+    def test_ambiguous_shared_rules_use_normal_discovery(self):
+        def search():
+            return explain("needle", self.tree), diagnose_search(self.tree, "needle")
+
+        baseline = search()
+        self.exclude.write_bytes(b"*.{txt,js}\n")
+        self.assertEqual(search(), baseline)
+        for rule in (b"[z-a]", b"[a-z]*", b"file\\ name", b"hit.txt ", b"hit.txt\t", b"hit.txt\xc2\xa0", b"src/**", b"\xff"):
+            with self.subTest(rule=rule):
+                self.exclude.write_bytes(rule + b"\nhit.txt\n")
+                self.assertEqual(search(), baseline)
+
+    def test_nested_checkout_disables_outer_shared_rules(self):
+        for directory, marker in (("pkg", ".git/HEAD"), ("deep/pkg", ".git")):
+            with self.subTest(marker=marker):
+                checkout = self.tree / directory
+                path = checkout / marker
+                path.parent.mkdir(parents=True)
+                path.write_text("gitdir: ../../private-admin\n")
+                (checkout / "src").mkdir()
+                (self.tree / "hit.txt").rename(checkout / "src/hit.txt")
+                self.exclude.write_text("*.txt\n")
+                self.assertEqual(explain("needle", self.tree)["status"], "matched")
+                result = diagnose_search(self.tree, "needle")
+                self.assertEqual(result["matching_paths"], [f"{directory}/src/hit.txt"])
+                (checkout / "src/hit.txt").rename(self.tree / "hit.txt")
+                shutil.rmtree(checkout)
+
+    def test_failed_checkout_probe_uses_normal_discovery(self):
+        run = _Ripgrep.run
+        self.exclude.write_text("*.txt\n")
+
+        def fail_probe(rg, cwd, *args, **kwargs):
+            if "--quiet" in args:
+                raise _Limit("probe limit")
+            return run(rg, cwd, *args, **kwargs)
+
+        with patch.object(_Ripgrep, "run", fail_probe):
+            self.assertEqual(explain("needle", self.tree)["status"], "matched")
+            self.assertEqual(diagnose_search(self.tree, "needle")["matching_files"], 1)
 
     def test_parent_ignore_disables_shared_exclusion(self):
         (self.tree / "src").mkdir()

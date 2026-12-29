@@ -290,8 +290,8 @@ def _names(output):
     return {Path(name) for name in os.fsdecode(bytes(output)).split("\0") if name}
 
 
-def _shared_exclude(root):
-    from .evidence_rules import _read_small, _stat
+def _shared_exclude(root, rg):
+    from .evidence_rules import _ignore_data_safe, _read_small, _stat
 
     admin = root
     try:
@@ -306,11 +306,25 @@ def _shared_exclude(root):
             admin = _path(admin / os.fsdecode(data.removeprefix(prefix).rstrip(b"\r\n")))
         exclude = _path(admin / "info/exclude")
         data = _read_small(exclude, _stat(exclude))
-        if data and (admin / "HEAD").is_file() and any(
-            line.strip() and not line.startswith(b"#") for line in data.removeprefix(b"\xef\xbb\xbf").splitlines()
-        ):
+        if not data or not _ignore_data_safe(data) or not (admin / "HEAD").is_file():
+            return
+        rules = [line.removesuffix(b"\r") for line in data.removeprefix(b"\xef\xbb\xbf").split(b"\n")
+                 if line.strip() and not line.startswith(b"#")]
+        if not rules or any(b"**" in rule or rule != rule.rstrip() for rule in rules):
+            return
+
+        # An outer --ignore-file also affects nested checkouts. Reserve time
+        # for normal discovery if this optional probe cannot finish.
+        deadline = rg.deadline
+        try:
+            rg.deadline -= rg.remaining() * 0.9
+            code, _, err = rg.run(root, *_LIST, "--quiet", "--hidden", "--no-ignore",
+                                  "--glob", "**/.git", "--glob", "**/.git/HEAD", "--glob", "!/.git", "--", ".")
+        finally:
+            rg.deadline = deadline
+        if code == 1 and not err:
             return exclude
-    except (OSError, ValueError):
+    except (OSError, ValueError, _Limit):
         return None
 
 
@@ -724,7 +738,7 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
             outer = next((p for p in reversed(root.parents)
                           if workspace is None or p.is_relative_to(workspace)
                           if (p / ".ignore").is_file() or (p / ".rgignore").is_file()), None)
-            if outer is None and (workspace is not None or glob is None) and (exclude := _shared_exclude(root)):
+            if outer is None and (workspace is not None or glob is None) and (exclude := _shared_exclude(root, rg)):
                 rg.shared[root] = exclude
         if not directory and rg.in_metadata(str(base)):
             return _result("no_files", "Git metadata is outside the search scope.", 0, coverage_complete=True)
