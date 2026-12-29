@@ -1,14 +1,12 @@
 """Optional provenance for already-observed search exclusions."""
 
-import codecs
 import os
-import re
 import stat
 import subprocess
 from functools import cache
 from itertools import islice
 from pathlib import Path
-from tempfile import TemporaryDirectory, TemporaryFile
+from tempfile import TemporaryFile
 
 _MAX_SAMPLES = 16
 _MAX_DEPTH = 48
@@ -155,9 +153,11 @@ def _probe(paths, root, remaining):
     return probes
 
 
-def _git_records(cmd, names, root, remaining):
+def _check_ignore(git, names, root, remaining):
     env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
-    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_ATTR_NOSYSTEM="1")
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+    cmd = [git, "--no-pager", "--git-dir=.git", "--work-tree=.", "-c", "core.ignoreCase=false",
+           "-c", "core.excludesFile=", "check-ignore", "--stdin", "-z", "-v", "--no-index"]
     # File-backed streams keep Windows pipe I/O from blocking past the deadline.
     with TemporaryFile() as stdin, TemporaryFile() as stdout, TemporaryFile() as stderr:
         stdin.write(b"\0".join(names) + b"\0")
@@ -169,85 +169,6 @@ def _git_records(cmd, names, root, remaining):
             return b""
         stdout.seek(0)
         return stdout.read(_MAX_OUTPUT + 1)
-
-
-def _ascii_miss_safe(value, pattern, ignore_case):
-    if not pattern.isascii():
-        return False
-    label = value.lower().replace(b"_", b"-")
-    # Unicode simple folding adds long s and Kelvin sign to ASCII s and k.
-    folds = ignore_case and any(c in "sSkK" for c in pattern)
-    if re.fullmatch(rb"utf-?(16|32)(-?[lb]e)?(-bom)?", label):
-        # rg decodes UTF-16 BOMs. Otherwise ASCII code units contain NUL
-        # and trigger the binary exclusion. Only an all-s/k pattern can
-        # fold entirely to NUL-free UTF-16 code units.
-        if b"32" in label or label.endswith(b"-bom"):
-            return True
-        return not folds or bool(pattern.lower().strip("sk"))
-    if label in (b"euc-tw", b"windows-31j"):
-        return True
-    if not re.fullmatch(rb"[a-z0-9]+(-[a-z0-9]+)*", label):
-        return False
-    try:
-        name = codecs.lookup(label.decode("ascii")).name
-    except LookupError:
-        return False
-    # Round-tripping ASCII alone would also admit stateful codecs like ISO-2022.
-    if name in ("shift_jis", "shift_jis_2004", "shift_jisx0213"):
-        return "\\" not in pattern and "~" not in pattern
-    if name == "gb18030":
-        return not folds
-    return (name in {"ascii", "gbk", "gb2312", "big5", "big5hkscs", "cp932", "cp949", "cp950",
-                     "euc_jp", "euc_kr", "euc_jis_2004", "euc_jisx0213", "koi8-r", "koi8-u"}
-            or name.startswith(("iso8859-", "cp125")))
-
-
-def encoding_issue(paths, root, rg, pattern, ignore_case):
-    """Ask Git about worktree attributes only, even in an uninitialized workspace."""
-    unknown = "Could not verify working-tree-encoding."
-    seen = set()
-    declared = False
-    for path in paths:
-        directory = path.parent
-        while directory not in seen:
-            rg.remaining()
-            seen.add(directory)
-            attrs = directory / ".gitattributes"
-            data = _read_small(attrs, _stat(attrs))
-            if data is None:
-                return unknown
-            declared |= b"working-tree-encoding" in data
-            if directory == root:
-                break
-            directory = directory.parent
-    if not declared:
-        return ""
-    git = _git_path()
-    if not git or not rg.runs:
-        return unknown
-    rg.runs -= 1
-    # Eligible paths already share this root. Avoid walking every ancestor again.
-    depth = len(root.parts)
-    names = [os.fsencode("/".join(p.parts[depth:])) for p in paths]
-    # Keep the caller's index, config and info/attributes outside the probe.
-    with TemporaryDirectory() as tmp:
-        (Path(tmp) / "objects").mkdir()
-        (Path(tmp) / "refs").mkdir()
-        (Path(tmp) / "HEAD").write_bytes(b"ref: refs/heads/main\n")
-        cmd = [git, "--no-pager", f"--git-dir={tmp}", "--work-tree=.", "-c", "core.attributesFile=",
-               "check-attr", "-z", "--stdin", "working-tree-encoding"]
-        out = _git_records(cmd, names, root, rg.remaining)
-    if len(out) > _MAX_OUTPUT or not out.endswith(b"\0"):
-        return unknown
-    fields = out[:-1].split(b"\0")
-    if len(fields) != 3 * len(names) or fields[::3] != names:
-        return unknown
-    for value in set(fields[2::3]):
-        if value in (b"unspecified", b"unset") or value.lower() in (b"utf-8", b"utf8"):
-            continue
-        if not _ascii_miss_safe(value, pattern, ignore_case):
-            return "Ripgrep's default decoding may differ from working-tree-encoding."
-    return ""
 
 
 def git_rules(paths, root, remaining):
@@ -269,9 +190,7 @@ def git_rules(paths, root, remaining):
         probes = _probe(paths, root, remaining)
         if not probes or _global_rules_possible(root, remaining):
             return {}
-        cmd = [git, "--no-pager", "--git-dir=.git", "--work-tree=.", "-c", "core.ignoreCase=false",
-               "-c", "core.excludesFile=", "check-ignore", "--stdin", "-z", "-v", "--no-index"]
-        output = _git_records(cmd, probes, root, remaining)
+        output = _check_ignore(git, probes, root, remaining)
     except (OSError, subprocess.TimeoutExpired):
         return {}
     if len(output) > _MAX_OUTPUT:

@@ -40,104 +40,51 @@ class ExplainTests(unittest.TestCase):
     def skip(path, kind, is_dir=False, rule=None):
         return dict(path=path, kind=kind, is_dir=is_dir, rule=rule)
 
-    def check_encoding(self, pattern, status, count=1):
-        report = self.report(status, count, pattern, "a.txt")
-        if status == "partial":
-            self.assertIn("encoding", report["detail"])
-            self.assertFalse(report["coverage_complete"])
-        for fold in (False, True):
-            result = diagnose_search(self.root, pattern.upper() if fold else pattern, "a.txt", ignore_case=fold)
-            self.assertEqual((result["status"], result["files_searched"]), (status, count))
-            self.assertEqual(result["coverage_complete"], status != "partial")
-            if status == "partial":
-                self.assertEqual(result["next_step"], {"action": "review_encoding", "requires_approval": True})
-
-    def test_legacy_encodings(self):
-        for codec, word in [("ISO-8859-1", "café"), ("Windows-1252", "€"),
-                            ("Shift_JIS", "日本"), ("GBK", "中文")]:
+    def test_invalid_utf8_only_qualifies_encoding_sensitive_misses(self):
+        for codec, word in [("latin1", "café"), ("cp1252", "€"), ("shift_jis", "日本"), ("gbk", "中文")]:
             with self.subTest(codec=codec):
                 self.put("a.txt", ("Test " + word).encode(codec))
-                attrs = self.put(".gitattributes", f"a.txt text working-tree-encoding={codec}\n".encode())
-                self.check_encoding(word, "partial")
-                self.check_encoding("absent", "no_match" if shutil.which("git") else "partial")
-                self.check_encoding("Test", "matched")
-                attrs.unlink()
-                self.check_encoding(word, "partial")
-                self.check_encoding("absent", "no_match")
-                self.check_encoding("Test", "matched")
+                report = self.report("partial", 1, word)
+                self.assertFalse(report["coverage_complete"])
+                self.assertIn("UTF-8", report["detail"])
+                self.assertTrue(self.report("no_match", 1, "absent")["coverage_complete"])
+                self.check("matched", 1, "Test")
+                for query in (word, "absent", "KEY"):
+                    result = diagnose_search(self.root, query, ignore_case=True)
+                    self.assertEqual(result["status"], "partial")
+                    self.assertFalse(result["coverage_complete"])
+                    self.assertEqual(result["next_step"], {"action": "review_encoding", "requires_approval": True})
+                result = diagnose_search(self.root, "find", ignore_case=True)
+                self.assertEqual(result["status"], "no_match")
+                self.assertTrue(result["coverage_complete"])
 
-    @unittest.skipUnless(shutil.which("git"), "Git is unavailable")
-    def test_encoding_applies_only_to_selected_paths(self):
-        self.put(".gitattributes", b"*.txt working-tree-encoding=GBK\na.txt working-tree-encoding=UTF-8\n")
-        self.put("b.txt", b"ascii")
-        self.put("a.txt", b"x" * 65535 + "é".encode())
-        self.check_encoding("ñ", "no_match")
-        self.assertTrue(self.report("no_match", 1, "ñ", glob="a.txt")["coverage_complete"])
-        self.assertFalse(self.report("partial", 2, "ñ", glob="*.txt")["coverage_complete"])
-        self.put("a.txt", b"x" * 65536 + b"\xc3")
-        self.check_encoding("ñ", "partial")
+    def test_invalid_lines_and_binary_exclusions(self):
+        self.put("a.txt", b"")
+        self.put("b.txt", b"ok\r\n" + b"x" * 100000 + "€".encode())
+        self.put("le.txt", b"\xff\xfe" + "café".encode("utf-16le"))
+        self.put("be.txt", b"\xfe\xff" + "café".encode("utf-16be"))
+        self.assertTrue(self.report("no_match", 4, "中")["coverage_complete"])
+        self.put("data.bin", b"\x80\x00")
+        report = self.report("partial", 4, "中")
+        self.assertTrue(report["coverage_complete"])
+        self.assertEqual(report["skipped_paths"], [self.skip("data.bin", "binary")])
+        for bad in (b"\xc0\x80", b"\xed\xa0\x80", b"\xf4\x90\x80\x80", b"\xe2\x82"):
+            with self.subTest(bad=bad):
+                self.put("a.txt", b"ok\r\n" + b"x" * 100000 + bad)
+                self.assertFalse(self.report("partial", 4, "中")["coverage_complete"])
+                self.assertTrue(self.report("matched", 4, "café")["coverage_complete"])
 
-    @unittest.skipUnless(shutil.which("git"), "Git is unavailable")
-    def test_ascii_encoding_exceptions(self):
-        self.put("a.txt", b"test")
-        for codec in ("ISO-8859-15", "cp1251", "GB18030", "Big5", "EUC-JP", "EUC-KR", "EUC-CN", "EUC-TW"):
-            with self.subTest(codec=codec):
-                self.put(".gitattributes", f"a.txt working-tree-encoding={codec}\n".encode())
-                self.check_encoding("findRecord", "no_match")
-        for codec in ("UTF-7", "ISO-2022-JP", "HZ", "CP037", "unknown", "ISO-8859-99", "cp1252!"):
-            with self.subTest(codec=codec):
-                self.put(".gitattributes", f"a.txt working-tree-encoding={codec}\n".encode())
-                self.check_encoding("absent", "partial")
-        self.put(".gitattributes", b"a.txt working-tree-encoding=SJIS\n")
-        self.check_encoding("a\\b", "partial")
-        self.check_encoding("~", "partial")
-        self.check_encoding("absent", "no_match")
-
-    @unittest.skipUnless(shutil.which("git"), "Git is unavailable")
-    def test_ascii_case_folding_can_match_non_ascii_text(self):
-        self.put(".gitattributes", b"a.txt working-tree-encoding=GB18030\n")
-        self.put("a.txt", "Key ſet".encode("gb18030"))
-        for pattern in ("key", "set"):
-            self.check("no_match", 1, pattern, "a.txt")
-            result = diagnose_search(self.root, pattern, "a.txt", ignore_case=True)
-            self.assertEqual(result["next_step"]["action"], "review_encoding")
-        self.put(".gitattributes", b"a.txt working-tree-encoding=UTF-16LE\n")
-        self.put("a.txt", "Kſ".encode("utf-16le"))
-        result = diagnose_search(self.root, "ks", "a.txt", ignore_case=True)
-        self.assertEqual(result["next_step"]["action"], "review_encoding")
-        self.check_encoding("absent", "no_match")
-
-    @unittest.skipUnless(shutil.which("git"), "Git is unavailable")
-    def test_wide_ascii_binary_classification(self):
-        for codec in ("UTF-16LE", "UTF-16BE", "UTF-32LE", "UTF-32BE"):
-            for bom in (False, True):
-                with self.subTest(codec=codec, bom=bom):
-                    label = codec + ("-BOM" if bom else "")
-                    self.put(".gitattributes", f"*.txt working-tree-encoding={label}\n".encode())
-                    self.put("a.txt", (("\ufeff" if bom else "") + "Test").encode(codec))
-                    if bom and codec.startswith("UTF-16"):
-                        self.check_encoding("absent", "no_match")
-                    else:
-                        report = self.report("partial", 0, "Test", "a.txt")
-                        self.assertTrue(report["coverage_complete"])
-                        self.assertIn("1 binary", report["detail"])
-                        result = diagnose_search(self.root, "test", "a.txt", ignore_case=True)
-                        self.assertEqual(result["next_step"]["action"], "review_exclusions")
-
-    def test_utf16_encodings(self):
-        for codec, bom in [("UTF-16LE", b"\xff\xfe"), ("UTF-16BE", b"\xfe\xff")]:
-            with self.subTest(codec=codec):
-                self.put(".gitattributes", f"*.txt working-tree-encoding={codec}\n".encode())
-                self.put("a.txt", "Test café".encode(codec))
-                self.check("partial", 0, "Test", "a.txt")
-                self.check_encoding("café", "partial", 0)
-                self.put("a.txt", "中文".encode(codec))  # Neither code unit contains NUL.
-                self.check_encoding("中文", "partial")
-                self.put("a.txt", bom + "Test café".encode(codec))
-                self.check_encoding("Test", "matched")
-                self.check_encoding("café", "matched")
-                (self.root / ".gitattributes").unlink()
-                self.check_encoding("absént", "no_match")
+    def test_encoding_check_only_covers_searched_text(self):
+        self.put(".gitignore", b"ignored.txt\n")
+        self.put("ignored.txt", b"\xff")
+        self.put("other.dat", b"\xff")
+        self.put("a.txt", b"ok")
+        self.assertTrue(self.report("partial", 1, "é", glob="*.txt")["coverage_complete"])
+        self.put("a.txt", b"\xff")
+        with patch("diditsearch.explain._PROCESS_LIMIT", 2):
+            report = explain("é", self.root)
+        self.assertEqual(report["status"], "partial")
+        self.assertFalse(report["coverage_complete"])
 
     def test_literal_case_and_exact_count(self):
         self.put("plain.txt", b"-needle[.]\nsecond\n")

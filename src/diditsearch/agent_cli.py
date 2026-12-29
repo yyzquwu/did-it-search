@@ -14,7 +14,9 @@ _MATCHING_FILES = ("matching_files counts distinct matching file paths. Hard lin
 _REVIEW_STEPS = (
     "review_ignore_rules means a malformed ignore rule interrupted the search, possibly in a folder "
     "the glob does not select. Ask before reviewing the rule, or search a narrower path that avoids it. "
-    "review_encoding means text decoding is uncertain. Ask before checking the encoding and retrying with a UTF-8 copy."
+    "review_encoding flags invalid UTF-8 (e.g. Latin-1, Shift_JIS or GBK) on a miss that could match non-ASCII "
+    "text. Ask before retrying on a UTF-8 copy. Encoding rules in .gitattributes are ignored. Valid UTF-8 bytes "
+    "(e.g. UTF-7 or ISO-2022) and misleading UTF-16 BOMs can hide legacy text."
 )
 _TOOLS = {
     "diagnose_search": (

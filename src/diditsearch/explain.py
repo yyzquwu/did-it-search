@@ -1,6 +1,5 @@
 """Bounded, local ripgrep diagnostics for a case-sensitive literal search."""
 
-import codecs
 import math
 import os
 import re
@@ -543,32 +542,6 @@ def _attribute(rg, root, base, examples):
             paths[path]["rule"] = rule
 
 
-def _check_encoding(rg, root, eligible, text_paths, pattern, ignore_case):
-    from .evidence_rules import encoding_issue
-
-    try:
-        issue = encoding_issue(eligible, root, rg, pattern, ignore_case)
-        if issue:
-            return issue
-        decoder = codecs.getincrementaldecoder("utf-8")()
-        for path in text_paths:
-            rg.remaining()
-            with open(path, "rb", buffering=0) as stream:
-                chunk = stream.read(65536)
-                if chunk.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
-                    continue  # ripgrep auto-decodes these.
-                while chunk:
-                    decoder.decode(chunk)
-                    rg.remaining()
-                    chunk = stream.read(65536)
-                decoder.decode(b"", final=True)
-    except UnicodeDecodeError:
-        return "Some searched text is invalid UTF-8."
-    except (OSError, subprocess.TimeoutExpired):
-        return "Could not verify the text encoding."
-    return ""
-
-
 def _result(status, detail, files_searched=None, *, skipped_paths=(), coverage_complete=False) -> ExplainReport:
     return {"status": status, "detail": detail, "files_searched": files_searched,
             "skipped_paths": list(skipped_paths), "coverage_complete": coverage_complete}
@@ -591,8 +564,8 @@ def explain(pattern, path=".", glob=None, *, timeout=5.0) -> ExplainReport:
 
     files_searched counts eligible text files searched, including empty files. NUL
     bytes after ripgrep's default decoding indicate binary data. Ignored or binary
-    inputs in the selected scope make a miss partial. Uncertain decoding also
-    makes a miss partial and marks coverage incomplete. Default hidden filtering
+    inputs in the selected scope make a miss partial. Invalid UTF-8 makes a
+    miss incomplete if the literal can match non-ASCII text. Default hidden filtering
     retains its original search status. A confirmed text match takes precedence
     over exclusions and interruptions. The count is unknown if the eligible search
     is interrupted.
@@ -693,7 +666,9 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
 
         filter_reason = None
         used_fallback = False
-        text_names = []
+        # Unicode simple case folding includes long s and the Kelvin sign.
+        check_utf8 = not pattern.isascii() or (ignore_case and any(c in "sSkK" for c in pattern))
+        invalid_utf8 = False
 
         def record_binary(batch, text):
             nonlocal binary, binaries, examples
@@ -704,10 +679,23 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
             examples = [_skip(base, name, "binary") for name in binaries]
 
         def scan(batch, *, grouped=False):
-            nonlocal incomplete, matched, searched
-            code, out, err = rg.run(base, *_SCAN, "--text", "--files-without-match", "-e", r"\x00", "--", *batch)
+            nonlocal incomplete, matched, searched, invalid_utf8
+            # A Unicode regex can span the entire line only if every byte
+            # decodes. Check for NUL in the same pass, after rg's BOM handling.
+            validate = check_utf8 and not (invalid_utf8 or matched)
+            probe = ("--invert-match", "--line-regexp", "-e", r"[^\x00]*") if validate else ("-e", r"\x00")
+            code, out, err = rg.run(base, *_SCAN, "--text", "--files-without-match", *probe, "--", *batch)
             text = _names(out)
             clean = code in (0, 1) and not err
+            invalid = False
+            if validate and clean and len(text) < len(batch):
+                # Only suspect files need a second pass to distinguish binary
+                # exclusions from text that must still be searched for hits.
+                suspect = [name for name in batch if Path(name) not in text]
+                code, out, err = rg.run(base, *_SCAN, "--text", "--files-without-match", "-e", r"\x00", "--", *suspect)
+                clean = code in (0, 1) and not err
+                invalid = bool(out)
+                text.update(_names(out))
             if not clean:
                 if grouped:
                     raise _Incomplete("Incomplete binary check.")
@@ -725,8 +713,7 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                 if matches is not None and hits:
                     matches.add(base, hits)
                 searched += len(paths)
-                if not matched and not pattern.isascii():
-                    text_names.extend(paths)
+                invalid_utf8 |= invalid
                 incomplete |= not clean
             if grouped:
                 record_binary(batch, text)
@@ -735,7 +722,7 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         def fallback(files, flags, reason):
             nonlocal filter_reason, incomplete
             # Finish the first probe before planning ahead. Grow only on success:
-            # a failed group adds at most one listing and two scans before retry.
+            # a failed group adds one listing and up to three scans before retry.
             for parent, paths in groupby(sorted(files), key=lambda p: p.parent):
                 size = 1
                 while group := list(islice(paths, size)):
@@ -809,10 +796,6 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         if filter_reason:
             raise _Incomplete(filter_reason)
         count = searched
-        text_paths = (os.path.join(base, name) for name in text_names)
-        encoding = "" if matched else _check_encoding(rg, workspace or root, eligible, text_paths, pattern, ignore_case)
-        if encoding and matches is not None:
-            matches.encoding_issue = True
         # Count excluded names after searching so a large ignored tree cannot hide a verified hit.
         selected = scope | _selected(rg, target, directory, glob) if directory else scope
         skipped = dict.fromkeys(selected - eligible, "ignored")
@@ -872,8 +855,10 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
     detail = "Found no literal match in the searched text files." if searched else "No eligible text files were searched."
     if matched:
         detail = "Found a literal match."
-    if encoding:
-        extra_detail += f" {encoding} Check the encoding and retry with a UTF-8 copy."
-    status = "matched" if matched else "partial" if ignored or binary or encoding else "no_match"
+    elif invalid_utf8:
+        if matches is not None:
+            matches.encoding_issue = True
+        extra_detail += " Some searched text is invalid UTF-8. Check the encoding and retry with a UTF-8 copy."
+    status = "matched" if matched else "partial" if ignored or binary or invalid_utf8 else "no_match"
     return _result(status, detail + _skip_note(ignored, hidden, binary) + extra_detail, searched,
                    skipped_paths=examples, coverage_complete=not extra_detail)
