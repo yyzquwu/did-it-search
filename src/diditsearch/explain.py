@@ -286,31 +286,57 @@ def _names(output):
     return {Path(name) for name in os.fsdecode(bytes(output)).split("\0") if name}
 
 
-def _shared_rules(rg, root, target, *, use_global):
-    """Measure the effect of info/exclude independently of global rules."""
+def _shared_rules(root):
     from .evidence_rules import _read_small, _stat
 
     exclude = _gitfile_exclude(root)
     if not exclude:
-        return set(), set()
+        return None
     data = _read_small(exclude, _stat(exclude))
     if data is not None and not any(
         line.rstrip(b" \r") and not line.startswith(b"#")
         for line in data.removeprefix(b"\xef\xbb\xbf").split(b"\n")
     ):
-        return set(), set()
+        return None
 
-    # Keep local rules above both files. For the CLI, replay the default
-    # global file below info/exclude so negations work in either direction.
-    flags = ("--hidden", "--no-require-git", "--no-ignore-parent", "--no-ignore-global",
-             *_prune(target.relative_to(root).parts))
+    return exclude
+
+
+def _shared_paths(rg, root, outer, target, explicit, glob, shared, use_global):
+    # Anchor rules at the checkout even for subfolder searches. Prune excluded
+    # trees before loading nested rules or spending the output budget on names.
+    flags = ("--no-ignore-parent", "--no-ignore-global")
     if use_global:
-        global_file = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "git/ignore"
+        config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+        global_file = config / "git/ignore"
         if global_file.is_absolute() and global_file.is_file():
             flags += ("--ignore-file", str(global_file))
-    before = _files(rg, root, *flags)
-    after = _files(rg, root, *flags, shared=exclude)
-    return before - after, after - before if use_global else set()
+    eligible = _workspace_walk(rg, root, target, explicit, glob, flags=flags, shared=shared)
+    if outer is not None:
+        eligible |= _parent_exceptions(rg, outer, root, target, explicit, glob)
+    return {p for p in eligible if p.is_relative_to(target)}
+
+
+def _parent_exceptions(rg, outer, root, target, hidden, glob):
+    """Only explicit ripgrep exceptions can override a checkout exclusion."""
+    from .evidence_rules import _read_small, _stat
+
+    for parent in root.parents:
+        for name in (".ignore", ".rgignore"):
+            path = parent / name
+            if (info := _stat(path)) is None:
+                continue
+            data = _read_small(path, info)
+            if data is None or b"!" in data:
+                # Deny files by default, leaving directories open for traversal.
+                with TemporaryDirectory() as tmp:
+                    deny = Path(tmp) / "files"
+                    deny.write_bytes(b"*\n!*/\n")
+                    flags = ("--no-ignore-vcs", "--ignore-file", str(deny))
+                    return _workspace_walk(rg, outer, target, hidden, glob, flags=flags)
+        if parent == outer:
+            break
+    return set()
 
 
 def _files(rg, cwd, *args, paths=(".",), shared=None):
@@ -349,13 +375,13 @@ def _hidden(path):
     return path.name.startswith(".") or (os.name == "nt" and path.stat().st_file_attributes & stat.FILE_ATTRIBUTE_HIDDEN)
 
 
-def _workspace_walk(rg, root, target, hidden, glob=None, candidates=None):
+def _workspace_walk(rg, root, target, hidden, glob=None, candidates=None, *, flags=(), shared=None):
     """Read parent rules within the workspace, including explicit re-inclusions."""
     parts = target.relative_to(root).parts
-    opts = ("--no-require-git",)
+    opts = ("--no-require-git", *flags)
     if hidden:
         # A positive glob overrides ignore rules. Keep this eligibility check independent.
-        return _files(rg, root, "--hidden", *opts, *_prune(parts))
+        return _files(rg, root, "--hidden", *opts, *_prune(parts), shared=shared)
     # Exclusions apply below the target, never to the target or its ancestors.
     if parts and glob and not glob.startswith("#"):
         prefix = "/" + "/".join(map(_literal_glob, parts)) + "/"
@@ -369,7 +395,7 @@ def _workspace_walk(rg, root, target, hidden, glob=None, candidates=None):
     def walk(*extra):
         if candidates is not None:
             return _restricted(rg, root, target, candidates, *opts, *extra)
-        return _files(rg, root, *opts, *extra, *_prune(parts))
+        return _files(rg, root, *opts, *extra, *_prune(parts), shared=shared)
 
     # Naming a hidden directory makes its ancestors visible, not its hidden children.
     # These low-priority rules contain only depths, never workspace names or contents.
@@ -418,7 +444,7 @@ def _nested_inclusions(rg, outer, root, target, hidden, eligible, glob, possible
                     rules.append(".gitignore")
                     git = parent / ".git"
                     if meta := _stat(git):
-                        # The root gitfile's shared rules are checked after both walks.
+                        # Only replay files already eligible under any active shared rules.
                         local = _regular(meta, stat.S_ISDIR)
                         if not local and not (parent == root and _regular(meta, stat.S_ISREG)):
                             raise _Incomplete("Unsupported nested Git metadata.")
@@ -713,10 +739,11 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
             return _result("no_files", "Git metadata is outside the search scope.", 0, coverage_complete=True)
         glob_args = ("--glob", glob) if glob is not None else ()
         explicit = not directory or bool(glob and not glob.startswith(("!", "#") if workspace else "!"))
+        shared = _shared_rules(root)
         scope = set()
         if not directory:
             scope = _selected(rg, target, False, glob, workspace)
-        elif workspace is None:
+        elif workspace is None and not shared:
             scope = _files(rg, target, "--no-require-git", *glob_args)
         elif explicit:
             # A quiet name-only probe can prove a glob empty without printing
@@ -725,24 +752,20 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                                  *_METADATA, "--", ".")
             if code == 1 and not err:
                 return _result("no_files", "No files were selected by the requested scope.", 0, coverage_complete=True)
-        excluded, included = _shared_rules(rg, root, target, use_global=workspace is None)
-        selection = None
-        if included and directory:
-            # Global negations cannot expand the requested glob or hidden-file scope.
-            selection = _selected(rg, target, directory, glob)
-            scope |= included & selection
-
         outer = None
-        if (scope or workspace is not None) and (root / ".git").exists():
+        if (shared or scope or workspace is not None) and (root / ".git").exists():
             outer = next((p for p in reversed(root.parents)
                           if workspace is None or p.is_relative_to(workspace)
                           if (p / ".ignore").is_file() or (p / ".rgignore").is_file()), None)
         incomplete = False
         pending = set()
-        if workspace is not None:
-            eligible, incomplete = _workspace_paths(
-                rg, root, outer, target, explicit, glob if directory else None, matches=matches
-            )
+        if workspace is not None or shared:
+            if shared:
+                eligible = _shared_paths(rg, root, outer, target, explicit, glob, shared, workspace is None)
+            else:
+                eligible, incomplete = _workspace_paths(
+                    rg, root, outer, target, explicit, glob if directory else None, matches=matches
+                )
             if not directory:
                 eligible &= scope
             else:
@@ -758,9 +781,6 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         else:
             # Outer verification narrows eligible in place. Keep scope for skip accounting.
             eligible = scope.copy()
-
-        eligible |= included & scope
-        eligible -= excluded
 
         multiline = ("--multiline",) if "\n" in pattern else ()
         case_flag = "--ignore-case" if ignore_case else "--case-sensitive"
@@ -871,8 +891,6 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                 )
                 incomplete |= partial
                 recovered &= pending
-                scope.update(recovered & excluded)
-                recovered -= excluded
                 yield from verified_batches(recovered)
                 scope.update(recovered)
                 eligible.update(recovered)
@@ -885,9 +903,7 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
             raise _Incomplete(filter_reason)
         count = searched
         # Count excluded names after searching so a large ignored tree cannot hide a verified hit.
-        if directory and selection is None:
-            selection = _selected(rg, target, directory, glob)
-        selected = scope | selection if directory else scope
+        selected = scope | _selected(rg, target, directory, glob) if directory else scope
         skipped = dict.fromkeys(selected - eligible, "ignored")
         ignored = len(skipped)
         # The search verdict is known. Extra evidence can use only the remaining budget.

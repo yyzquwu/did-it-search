@@ -48,15 +48,13 @@ class SharedExcludeTests(unittest.TestCase):
             self.assertEqual(result["skipped_paths"], [dict(path="tree/src/hit.txt", kind="ignored", is_dir=False)])
             self.assertEqual(explain("needle", self.workspace / path, glob)["files_searched"], 0)
 
-    def test_negated_dotfile_stays_hidden_at_both_depths(self):
+    def test_negated_dotfile_matches_at_both_depths(self):
         self.exclude.write_text("!/src/.env.example\n")
         (self.tree / "src").mkdir()
         (self.tree / "src/.env.example").write_text("hidden")
         for path in (".", "src"):
             for result in (diagnose_search(self.tree, "hidden", path), explain("hidden", self.tree / path)):
-                self.assertNotEqual(result["status"], "matched")
-                self.assertEqual(result["skipped_paths"][0]["kind"], "hidden")
-                self.assertTrue(result["skipped_paths"][0]["path"].endswith(".env.example"))
+                self.assertEqual(result["status"], "matched")
 
     def test_shared_rules_beat_global_rules(self):
         for shared, other, count in (("hit.txt", "!hit.txt", 0), ("!hit.txt", "hit.txt", 1)):
@@ -73,6 +71,21 @@ class SharedExcludeTests(unittest.TestCase):
         (self.tree / "src/hit.txt").write_text("nested")
         self.assertEqual(explain("nested", self.tree)["status"], "partial")
         self.assertEqual(diagnose_search(self.tree, "nested")["status"], "matched")
+
+    def test_parent_exception_beats_shared_exclude(self):
+        self.exclude.write_text("/hit.txt\n")
+        (self.workspace / ".ignore").write_text("!/tree/hit.txt\n")
+        self.assertEqual(diagnose_search(self.workspace, "needle", "tree")["matching_files"], 1)
+        self.assertEqual(explain("needle", self.tree)["status"], "matched")
+
+    def test_shared_excluded_tree_cannot_block_hit(self):
+        self.exclude.write_text("/vendor/\n")
+        vendor = self.tree / "vendor"
+        vendor.mkdir()
+        (vendor / ".ignore").write_text("[z-a]\n")
+        (vendor / "decoy.txt").write_text("needle")
+        for result in (diagnose_search(self.tree, "needle"), explain("needle", self.tree)):
+            self.assertEqual((result["status"], result["files_searched"]), ("matched", 1))
 
     def test_parent_negation_survives(self):
         self.exclude.write_text("other\n")
