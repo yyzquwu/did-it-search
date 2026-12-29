@@ -38,12 +38,14 @@ class SharedExcludeTests(unittest.TestCase):
         self.assertEqual(explain("needle", self.tree)["status"], "partial")
 
     def test_outer_walk_cannot_restore_shared_exclusion(self):
-        self.exclude.write_text("hit.txt\n")
-        (self.workspace / ".ignore").write_text("other\n")
-        for path, glob in (("tree", None), ("tree", "*.txt"), ("tree/hit.txt", None)):
+        (self.tree / "src").mkdir()
+        (self.tree / "hit.txt").rename(self.tree / "src/hit.txt")
+        self.exclude.write_text("/src/hit.txt\n")
+        (self.workspace / ".ignore").write_text("# parent\n")
+        for path, glob in (("tree/src", None), ("tree/src", "*.txt"), ("tree/src/hit.txt", None)):
             result = diagnose_search(self.workspace, "needle", path, glob)
             self.assertEqual(result["files_searched"], 0)
-            self.assertEqual(result["skipped_paths"], [dict(path="tree/hit.txt", kind="ignored", is_dir=False)])
+            self.assertEqual(result["skipped_paths"], [dict(path="tree/src/hit.txt", kind="ignored", is_dir=False)])
             self.assertEqual(explain("needle", self.workspace / path, glob)["files_searched"], 0)
 
     def test_negated_dotfile_stays_hidden_at_both_depths(self):
@@ -89,7 +91,11 @@ class SharedExcludeTests(unittest.TestCase):
                 reports = explain("needle", self.tree), diagnose_search(self.tree, "needle")
                 return reports, [call.args[1:] for call in run.call_args_list]
 
+        (self.workspace / ".ignore").write_text("!/tree/.env.example\n")
+        (self.tree / ".env.example").write_text("needle")
+        (self.tree / "hit.txt").unlink()
         baseline = search()
+        self.assertEqual(baseline[0][0]["status"], "matched")
         self.exclude.write_text("# comment\n\n# *.txt\n")
         self.assertEqual(search(), baseline)
 
