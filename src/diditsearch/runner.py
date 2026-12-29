@@ -3,12 +3,12 @@
 import json
 import math
 import os
-import signal
 import subprocess
 import time
-from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryFile
+
+from ._process import stop_tree
 
 if os.name == "nt":
     import _winapi
@@ -114,21 +114,7 @@ def _adapter_result(case, argv, timeout, env):
                 try:
                     process.wait(timeout=timeout)
                 except subprocess.TimeoutExpired as exc:
-                    # A Windows venv launcher starts a second Python process. Terminate
-                    # its tree before removing the per-case working directory.
-                    if os.name == "nt":
-                        with suppress(KeyError, OSError, subprocess.TimeoutExpired):
-                            kill = Path(os.environ["SystemRoot"], "System32", "taskkill.exe")
-                            subprocess.run([str(kill), "/PID", str(process.pid), "/T", "/F"],
-                                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                           stderr=subprocess.DEVNULL, timeout=3)
-                    else:
-                        try:
-                            os.killpg(process.pid, signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass
-                    process.kill()
-                    process.wait()
+                    stop_tree(process)
                     if os.name == "nt":
                         _wait_for_cwd_release(case.root)
                     raise _AdapterError(f"Adapter timeout after {timeout:g}s{_diagnostic(stderr)}") from exc
