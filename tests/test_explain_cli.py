@@ -127,15 +127,32 @@ class ExplainCliTests(unittest.TestCase):
             self.assertEqual((direct.returncode, direct.stdout, direct.stderr),
                              (0, follow_up.stdout, b""))
 
-    def test_follow_up_treats_lone_dash_as_a_filename(self):
-        out = StringIO()
+    def test_no_glob_retry_for_vanished_target(self):
         report = dict(status="no_files", detail="Glob selected no files.", files_searched=0)
-        with patch("diditsearch.explain_cli._explain", return_value=report), redirect_stdout(out):
-            self.assertEqual(main(["explain", "--json", "--glob=*.rs", "--", "-needle", "-"]), 1)
-        argv = json.loads(out.getvalue())["follow_up_argv"]
-        self.assertEqual(argv[-3:], ["--", "-needle", "./-"])
+        with TemporaryDirectory() as tmp:
+            target = Path(tmp, "gone")
+            target.mkdir()
+            target.rmdir()
+            with patch("diditsearch.explain_cli._explain", return_value=report), redirect_stdout(StringIO()) as out:
+                self.assertEqual(main(["explain", "--json", "--glob=*.rs", "hit", str(target)]), 1)
+            self.assertEqual(json.loads(out.getvalue()), dict(report, follow_up_argv=None))
+
+    def test_no_glob_retry_on_stat_error(self):
+        report = dict(status="no_files", detail="Glob selected no files.", files_searched=0)
+        with (patch("diditsearch.explain_cli._explain", return_value=report),
+              patch("diditsearch.explain_cli._rg_path", return_value="rg"),
+              patch.object(Path, "stat", side_effect=PermissionError("denied")),
+              redirect_stdout(StringIO()) as out):
+            self.assertEqual(main(["explain", "--json", "--glob=*.rs", "hit", "."]), 1)
+        self.assertEqual(json.loads(out.getvalue()), dict(report, follow_up_argv=None))
+
+    def test_follow_up_treats_lone_dash_as_a_filename(self):
         with TemporaryDirectory() as tmp:
             Path(tmp, "-").write_text("-needle\n", encoding="utf-8")
+            result = self.run_cli("--json", "--glob=*.rs", "--", "-needle", "-", cwd=tmp)
+            self.assertEqual(result.returncode, 1)
+            argv = json.loads(result.stdout)["follow_up_argv"]
+            self.assertEqual(argv[-3:], ["--", "-needle", "./-"])
             run = subprocess.run(argv, input=b"", cwd=tmp, capture_output=True, timeout=20)
             self.assertEqual((run.returncode, run.stdout.splitlines()), (0, [b"1:-needle"]))
 

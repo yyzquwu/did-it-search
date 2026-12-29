@@ -4,6 +4,7 @@ import json
 import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -85,6 +86,17 @@ def _has_skipped_candidate(report):
     return any(entry["kind"] in {"hidden", "ignored"} for entry in report.get("skipped_paths", ()))
 
 
+def _glob_retry_flag(path):
+    try:
+        target = Path(path).absolute()
+        if _in_git(target):
+            return None
+        kind = stat.S_IFMT(target.stat().st_mode)
+    except OSError:
+        return None
+    return {stat.S_IFDIR: "-l", stat.S_IFREG: "-n"}.get(kind)
+
+
 def _diagnose(pattern, path, glob=None, *, timeout=5.0, executable):
     counts = {}
     report = _explain(pattern, path, glob, timeout=timeout, executable=executable, cli_counts=counts)
@@ -94,8 +106,7 @@ def _diagnose(pattern, path, glob=None, *, timeout=5.0, executable):
     flags = ["-F", *(["--multiline"] if "\n" in pattern else [])]
     if executable and status in {"partial", "no_match", "no_files"}:
         if status == "no_files" and glob is not None:
-            if not _has_skipped_candidate(report) and not _in_git(Path(path).absolute()):
-                output = "-l" if Path(path).is_dir() else "-n"
+            if not _has_skipped_candidate(report) and (output := _glob_retry_flag(path)):
                 follow_up = [executable, "--no-config", output, *flags, "--", pattern, "./-" if path == "-" else path]
         elif candidate := _skipped_file(path, pattern, report, skipped_count):
             target, directory = candidate
