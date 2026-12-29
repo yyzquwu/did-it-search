@@ -80,6 +80,7 @@ class AgentTests(unittest.TestCase):
                     git("--git-dir", admin, "worktree", "add", "--orphan", "-b", branch, tree)
                     self.put(tree / "src/hit.py")
                     decoy = self.put(admin / "worktrees" / branch / "decoy.py")
+                    self.put(decoy.parent / "modules/sub/decoy.py")
                     for target in (decoy.parent, decoy):
                         self.assertEqual(explain("needle", target)["files_searched"], 0)
                         if layout == "checkout":
@@ -124,7 +125,7 @@ class AgentTests(unittest.TestCase):
             head.symlink_to("refs/heads/main")
             self.assertTrue(_git_head(head))
             head.unlink()
-            head.symlink_to("refs/../sample")
+            head.symlink_to("other/refs/heads/main")
             self.assertFalse(_git_head(head))
 
     def test_partial_git_layout_and_nested_checkout_are_source(self):
@@ -133,11 +134,12 @@ class AgentTests(unittest.TestCase):
         self.put("fixture/objects/sample.py")
         self.assertEqual(diagnose_search(self.root, "needle")["matching_files"], 2)
         self.put("fixture/config", "[core]\n\tbare = true\n")
-        for head in ("sample", "f" * 41, "ref: refs/", "ref: refs/heads/main\nextra", "0" * 4096):
+        for head in ("sample", "f" * 41, "ref: other/", "a" * 40 + "\nextra", "0" * 4096):
             self.put("fixture/HEAD", head)
             self.assertEqual(explain("needle", self.root)["status"], "matched")
             self.assertEqual(diagnose_search(self.root, "needle")["matching_files"], 2)
-        for head in ("a" * 40, "F" * 64 + "\n", "ref: refs/heads/main\n"):
+        for head in ("a" * 40, "F" * 64 + "\r\n", "ref:refs/", "ref:\t refs/heads/main\nextra",
+                     "ref: refs/heads/.invalid", "ref: refs/heads/" + "long/" * 220 + "main\n"):
             self.put("fixture/HEAD", head)
             self.assertEqual(diagnose_search(self.root, "needle")["files_searched"], 0)
         with patch("diditsearch.explain.open", side_effect=PermissionError):

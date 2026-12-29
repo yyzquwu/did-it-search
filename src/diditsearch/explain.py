@@ -131,26 +131,19 @@ def _git_head(path):
     try:
         mode = path.lstat().st_mode
         if stat.S_ISLNK(mode):
-            head = b"ref: " + os.fsencode(os.readlink(path))
-        elif stat.S_ISREG(mode):
-            with open(path, "rb", buffering=0, opener=opener) as file:
-                if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
-                    return False
-                data = file.read(1025)
-            if len(data) > 1024:
-                return False
-            head = data.removesuffix(b"\n").removesuffix(b"\r")
-            if len(head) in (40, 64) and re.fullmatch(rb"[0-9a-fA-F]+", head):
-                return True
-        else:
+            return os.readlink(path).startswith("refs/")
+        if not stat.S_ISREG(mode):
             return False
+        with open(path, "rb", buffering=0, opener=opener) as file:
+            if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                return False
+            head = file.read(80)
     except OSError:
         return False
-    if not re.fullmatch(rb"ref:[ \t]*refs/[^\x00-\x20\x7f~^:?*\[\\]+", head):
-        return False
-    return (b".." not in head and b"@{" not in head and not head.endswith(b".")
-            and all(part and not part.startswith(b".") and not part.endswith(b".lock")
-                    for part in head.split(b"/")[1:]))
+    if re.match(rb"ref:[ \t]*refs/", head):
+        return True
+    oid = head.removesuffix(b"\n").removesuffix(b"\r")
+    return len(oid) in (40, 64) and re.fullmatch(rb"[0-9a-fA-F]+", oid) is not None
 
 
 class _Ripgrep:
