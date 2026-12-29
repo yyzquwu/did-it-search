@@ -107,6 +107,7 @@ class PiAdapterTests(unittest.TestCase):
             "file:1: hello\nNo matches found ",
             "file:1: hello\nNo matches found \r \r",
             "No matches found\rfile:1: hello",
+            "a.txt:1: hit\nNo matches found\rfile:1: hello",
         ):
             with self.subTest(detail=detail):
                 self.write_tool(f"return {{content: [{{type: 'text', text: {json.dumps(detail)}}}]}};")
@@ -116,6 +117,9 @@ class PiAdapterTests(unittest.TestCase):
 
     def test_pi_hit_paths_text_context_and_notices(self):
         for detail in (
+            "a\rb.txt:1: needle",
+            "a\u2028b.txt:1: needle\u2028No matches found",
+            "a\u2029b.txt:1: needle\u2029No matches found",
             "report-2- final.ts:1: hello",
             "release-1- candidate/app.js:1: hello",
             "file:1: No matches found\r\n",
