@@ -43,9 +43,26 @@ def _in_git(path):
                for part in path.parts)
 
 
-def _skipped_file(path, entries):
-    if not entries:
+_SENSITIVE = re.compile(
+    r"(?:^|[._ -])(?:env(?:rc)?|secrets?|credentials?|passwords?|tokens?|private|auth|service[-_]?account|"
+    r"id_rsa|id_dsa|id_ecdsa|id_ed25519|ssh|aws|gnupg|netrc|npmrc|pypirc|docker|kube|"
+    r"pem|(?:api)?keys?|p12|pfx|jks)(?:[._ -]|$)",
+    re.IGNORECASE,
+)
+
+
+def _skipped_file(path, pattern, report):
+    entries = report.get("skipped_paths", ())
+    if not entries or not report.get("coverage_complete"):
         return None
+    # Examples already reflect the glob. Count directories and binaries too,
+    # so the only actionable example isn't mistaken for the only skip.
+    if len(entries) > 1:
+        if not any(char.isalnum() for char in pattern):
+            return None
+        entries = [entry for entry in entries if pattern in entry["path"]]
+        if len(entries) != 1:
+            return None
     req = Path(path)
     try:
         target = _path(req)
@@ -54,21 +71,23 @@ def _skipped_file(path, entries):
     if _in_git(target):
         return None
     directory = target.is_dir()
-    for entry in entries:
-        rel = Path(entry["path"])
-        if (entry["kind"] not in {"ignored", "hidden"} or entry["is_dir"] or rel.anchor
-                or not rel.parts or ".." in rel.parts or rel.name in {".gitignore", ".ignore", ".rgignore"}
-                or (not directory and rel != Path(target.name))):
-            continue
-        candidate = (req if directory else req.parent) / rel
-        if _in_git(candidate.absolute()):
-            continue
-        try:
-            actual = _path(candidate)
-            if not _in_git(actual) and actual.is_file():
-                return candidate.as_posix()
-        except (OSError, ValueError):
-            continue
+    entry = entries[0]
+    rel = Path(entry["path"])
+    if (entry["kind"] not in {"ignored", "hidden"} or entry["is_dir"] or rel.anchor
+            or not rel.parts or ".." in rel.parts or rel.name in {".gitignore", ".ignore", ".rgignore"}
+            or (not directory and rel != Path(target.name))):
+        return None
+    if directory and any(_SENSITIVE.search(part) for part in (target.name, *rel.parts)):
+        return None
+    candidate = (req if directory else req.parent) / rel
+    if _in_git(candidate.absolute()):
+        return None
+    try:
+        actual = _path(candidate)
+        if not _in_git(actual) and actual.is_file():
+            return candidate.as_posix()
+    except (OSError, ValueError):
+        return None
     return None
 
 
@@ -80,7 +99,7 @@ def _diagnose(pattern, path, glob=None, *, timeout=5.0, executable):
     if executable and status in {"partial", "no_match", "no_files"}:
         if status == "no_files" and glob is not None and not _in_git(Path(path).absolute()):
             follow_up = [executable, "--no-config", *flags, "--", pattern, "./-" if path == "-" else path]
-        elif target := _skipped_file(path, report.get("skipped_paths", ())):
+        elif target := _skipped_file(path, pattern, report):
             follow_up = [executable, "--no-config", "--no-follow", "--max-depth", "0",
                          "-H", *flags, "--", pattern, "./-" if target == "-" else target]
     return {**report, "follow_up_argv": follow_up}

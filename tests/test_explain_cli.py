@@ -182,6 +182,74 @@ class ExplainCliTests(unittest.TestCase):
             self.assertEqual((hit.returncode, hit.stderr), (0, b""))
             self.assertEqual(hit.stdout.splitlines(), [f"{name}:1:{pattern}".encode()])
 
+    def test_unrelated_hidden_examples_keep_the_diagnosis_without_a_command(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "visible").write_bytes(b"other")
+            (root / ".editorconfig").write_bytes(b"other")
+            (root / ".github").mkdir()
+            (root / ".github" / "ci.yml").write_bytes(b"actions/checkout")
+            run = self.run_cli("actions/checkout", ".", cwd=root)
+            structured = self.run_cli("actions/checkout", ".", "--json", cwd=root)
+            self.assertEqual((run.returncode, structured.returncode), (1, 1))
+            report = json.loads(structured.stdout)
+            self.assertEqual((report["status"], report["files_searched"]), ("no_match", 1))
+            self.assertIn(b"Skipped: .editorconfig (hidden)", run.stdout)
+            self.assertIn(b"Skipped: .github/ (hidden)", run.stdout)
+            self.assertIsNone(report["follow_up_argv"])
+            self.assertNotIn(b"To check only", run.stdout)
+
+    def test_mixed_skips_need_a_unique_path_clue(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".ignore").write_bytes(b"generated.txt\n")
+            (root / "generated.txt").write_bytes(b"other")
+            (root / "data.bin").write_bytes(b"\0other")
+            name = ".generated 'checkout & tools"
+            (root / name).write_bytes(b"checkout")
+            for pattern, expected in (("missing", None), ("generated", None), ("checkout", name)):
+                with self.subTest(pattern=pattern):
+                    run = self.run_cli(pattern, "--json", cwd=root)
+                    self.assertEqual(run.returncode, 2)
+                    report = json.loads(run.stdout)
+                    self.assertEqual({s["kind"] for s in report["skipped_paths"]},
+                                     {"ignored", "hidden", "binary"})
+                    argv = report["follow_up_argv"]
+                    self.assertEqual(argv and argv[-1], expected)
+            human = self.run_cli("checkout", cwd=root)
+            hit = self.run_shell(human.stderr.decode().splitlines()[-1].strip(), root)
+            self.assertEqual(hit.stdout.splitlines(), [f"{name}:1:checkout".encode()])
+
+    def test_glob_can_narrow_ignored_files_to_one(self):
+        with TemporaryDirectory() as tmp:
+            Path(tmp, ".ignore").write_bytes(b"*.txt\n*.py\n")
+            Path(tmp, "other.txt").write_bytes(b"other")
+            Path(tmp, "caller.py").write_bytes(b"needle")
+            for glob, expected in (("*.*", None), ("*.py", "caller.py")):
+                with self.subTest(glob=glob):
+                    run = self.run_cli("needle", "--glob", glob, "--json", cwd=tmp)
+                    argv = json.loads(run.stdout)["follow_up_argv"]
+                    self.assertEqual(argv and argv[-1], expected)
+
+    def test_sensitive_skips_require_an_explicit_file_target(self):
+        for name in (".env", ".env.local", ".credentials", "private.pem", "id_ed25519"):
+            with self.subTest(name=name), TemporaryDirectory() as tmp:
+                Path(tmp, ".ignore").write_text(name + "\n")
+                Path(tmp, name).write_bytes(b"synthetic")
+                for path in (".", name):
+                    run = self.run_cli(name, path, "--json", cwd=tmp)
+                    report = json.loads(run.stdout)
+                    self.assertEqual(report["skipped_paths"][0]["path"], name)
+                    argv = report["follow_up_argv"]
+                    self.assertEqual(argv and argv[-1], None if path == "." else name)
+
+    def test_windows_follow_up_quotes_special_paths(self):
+        from diditsearch.explain_cli import _shell_command
+
+        with patch("diditsearch.explain_cli.os.name", "nt"):
+            command = _shell_command(["rg", "--", "checkout", ".it's & [tools]"])
+        self.assertIn("""-ArgumentList '"--" "checkout" ".it''s & [tools]"'""", command)
+
     def test_no_follow_up_for_grouped_or_binary_skips_or_a_confirmed_hit(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -215,7 +283,8 @@ class ExplainCliTests(unittest.TestCase):
                 (root / "link").symlink_to(outside)
             except OSError as exc:
                 self.skipTest(f"Cannot create a symbolic link: {exc}")
-            report = dict(status="partial", detail="Some files were skipped.", files_searched=0)
+            report = dict(status="partial", detail="Some files were skipped.", files_searched=0,
+                          coverage_complete=True)
             for path in ("directory", ".git/metadata", "../outside", "link"):
                 entry = dict(path=path, kind="ignored", is_dir=False, rule=None)
                 with (self.subTest(path=path), redirect_stdout(StringIO()) as out,
