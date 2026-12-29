@@ -62,6 +62,22 @@ class SharedExcludeTests(unittest.TestCase):
                 self.exclude.write_bytes(rule + b"\nhit.txt\n")
                 self.assertEqual(search(), baseline)
 
+    def test_unexpected_shared_warning_is_private_and_incomplete(self):
+        self.exclude.write_text("*.tmp\n")
+        run = _Ripgrep.run
+
+        def warn(rg, cwd, *args, **kwargs):
+            if "--ignore-file" in args:
+                return 0, b"", os.fsencode(self.exclude) + b": line 1: error parsing glob 'private-rule': invalid"
+            return run(rg, cwd, *args, **kwargs)
+
+        with patch.object(_Ripgrep, "run", warn):
+            for result in (explain("needle", self.tree), diagnose_search(self.tree, "needle")):
+                self.assertEqual(result["status"], "partial")
+                self.assertFalse(result["coverage_complete"])
+                self.assertNotIn("private-admin", json.dumps(result))
+                self.assertNotIn("private-rule", json.dumps(result))
+
     def test_nested_checkout_disables_outer_shared_rules(self):
         for directory, marker in (("pkg", ".git/HEAD"), ("deep/pkg", ".git")):
             with self.subTest(marker=marker):

@@ -54,7 +54,6 @@ class ExplainReport(TypedDict):
 class _Matches:
     def __init__(self):
         self.ignore_parse_error = False
-        self.bad_shared = False
         self.limit = None
         self.skipped_counts = {}
         self.count = 0
@@ -112,7 +111,6 @@ class _Ripgrep:
     def __init__(self, deadline, executable):
         self.metadata = {}
         self.shared = {}
-        self.bad_shared = False
         self.deadline = deadline
         self.left = _OUTPUT_LIMIT
         self.runs = _PROCESS_LIMIT
@@ -306,7 +304,7 @@ def _shared_exclude(root, rg):
             admin = _path(admin / os.fsdecode(data.removeprefix(prefix).rstrip(b"\r\n")))
         exclude = _path(admin / "info/exclude")
         data = _read_small(exclude, _stat(exclude))
-        if not data or not _ignore_data_safe(data) or not (admin / "HEAD").is_file():
+        if not _ignore_data_safe(data) or not (admin / "HEAD").is_file():
             return
         rules = [line.removesuffix(b"\r") for line in data.removeprefix(b"\xef\xbb\xbf").split(b"\n")
                  if line.strip() and not line.startswith(b"#")]
@@ -330,13 +328,9 @@ def _shared_exclude(root, rg):
 
 def _files(rg, cwd, *args, paths=(".",)):
     # Anchor shared rules at the checkout and leave --no-ignore accounting alone.
-    shared = rg.shared.get(cwd) if "--no-require-git" in args else None
-    extra = ("--ignore-file", str(shared)) if shared else ()
-    code, out, err = rg.run(cwd, *_LIST, *args, *extra, *_METADATA, "--", *paths)
-    if shared and err and os.fsencode(shared) + b": line " in err:
-        rg.bad_shared = True
-        rg.shared.clear()
-        return _files(rg, cwd, *args, paths=paths)
+    if "--no-require-git" in args and cwd in rg.shared:
+        args += ("--ignore-file", str(rg.shared[cwd]))
+    code, out, err = rg.run(cwd, *_LIST, *args, *_METADATA, "--", *paths)
     if err.startswith((b"error parsing glob", b"rg: error parsing glob")):
         raise ValueError("Invalid ripgrep glob.")
     if code not in (0, 1) or err:
@@ -881,12 +875,6 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
 
         for batch in batches():
             scan(batch)
-        if rg.bad_shared:
-            if not incomplete and not filter_reason:
-                count = searched
-            if matches is not None:
-                matches.bad_shared = True
-            raise _IgnoreParseError("Ripgrep could not parse shared ignore rules.")
         if incomplete:
             raise _Incomplete("Ripgrep could not read or search all eligible files.")
         if filter_reason:
