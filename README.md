@@ -56,7 +56,7 @@ Git and ripgrep can disagree. For example, Git can fold case with `core.ignoreCa
 
 **In this checkout (unreleased)**, target a linked worktree, submodule or checkout with a separate Git directory directly to apply its shared `info/exclude`. The pinned 0.6.0 release can return matches from excluded files or Git metadata.
 
-- The tool follows regular Git pointer files even when the shared directory is outside the workspace. Active rules apply from the checkout root. Parent ripgrep exceptions can require an extra name-only walk. In the CLI, shared rules take precedence over Git’s default global ignore file. A custom `core.excludesFile` can still give different results.
+- The tool follows regular Git pointer files even when the shared directory is outside the workspace. Active rules apply from the checkout root. With parent ripgrep rules, an extra name-only walk uses temporary copies of the applicable excludes anchored to the checkout. Oversized rule files can make coverage incomplete. In the CLI, shared rules take precedence over Git’s default global ignore file. A custom `core.excludesFile` can still give different results.
 - A shared negation such as `!/src/.env.example` can make a dotfile searchable from both the checkout root and the subfolder.
 - The tool skips metadata while searching worktrees inside a bare repository. A nested `.git` file or directory marks a new checkout. A fixture with the same layout as a Git directory (including `HEAD`, `config`, `objects` and `refs`) is also skipped.
 

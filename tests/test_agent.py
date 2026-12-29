@@ -87,6 +87,28 @@ class SharedExcludeTests(unittest.TestCase):
         for result in (diagnose_search(self.tree, "needle"), explain("needle", self.tree)):
             self.assertEqual((result["status"], result["files_searched"]), ("matched", 1))
 
+    def test_parent_exception_cannot_reopen_pruned_tree(self):
+        self.exclude.write_text("/vendor/\n")
+        (self.workspace / ".ignore").write_text("!keep.txt\n")
+        vendor = self.tree / "vendor"
+        vendor.mkdir()
+        (vendor / ".ignore").write_text("!hit.txt\n")
+        (self.tree / "hit.txt").rename(vendor / "hit.txt")
+        self.assertEqual(diagnose_search(self.workspace, "needle", "tree")["matching_files"], 0)
+        self.assertEqual(explain("needle", self.tree)["files_searched"], 0)
+
+    def test_directory_exceptions_with_and_without_glob(self):
+        fixtures = self.tree / ".fixtures"
+        fixtures.mkdir()
+        (self.tree / "hit.txt").rename(fixtures / "hit.txt")
+        for parent, shared in (("!/tree/.fixtures/", "other"), ("other", "!/.fixtures/")):
+            (self.workspace / ".ignore").write_text(parent + "\n")
+            self.exclude.write_text(shared + "\n")
+            for glob in (None, "*.txt"):
+                with self.subTest(parent=parent, glob=glob):
+                    self.assertEqual(diagnose_search(self.workspace, "needle", "tree", glob)["matching_files"], 1)
+                    self.assertEqual(explain("needle", self.tree, glob)["status"], "matched")
+
     def test_parent_negation_survives(self):
         self.exclude.write_text("other\n")
         (self.workspace / ".ignore").write_text("!hit.txt\n")

@@ -302,41 +302,57 @@ def _shared_rules(root):
     return exclude
 
 
-def _shared_paths(rg, root, outer, target, explicit, glob, shared, use_global):
-    # Anchor rules at the checkout even for subfolder searches. Prune excluded
-    # trees before loading nested rules or spending the output budget on names.
-    flags = ("--no-ignore-parent", "--no-ignore-global")
-    if use_global:
-        config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-        global_file = config / "git/ignore"
-        if global_file.is_absolute() and global_file.is_file():
-            flags += ("--ignore-file", str(global_file))
-    eligible = _workspace_walk(rg, root, target, explicit, glob, flags=flags, shared=shared)
-    if outer is not None:
-        eligible |= _parent_exceptions(rg, outer, root, target, explicit, glob)
-    return {p for p in eligible if p.is_relative_to(target)}
-
-
-def _parent_exceptions(rg, outer, root, target, hidden, glob):
-    """Only explicit ripgrep exceptions can override a checkout exclusion."""
+def _rebased_rules(rg, path, prefix, dest):
+    """Anchor checkout patterns when walking from a parent .ignore."""
     from .evidence_rules import _read_small, _stat
 
-    for parent in root.parents:
-        for name in (".ignore", ".rgignore"):
-            path = parent / name
-            if (info := _stat(path)) is None:
+    data = _read_small(path, _stat(path))
+    if data is None or b"\n" in prefix or b"\r" in prefix:
+        raise _Incomplete("Cannot verify parent ignore exceptions.")
+    with dest.open("wb") as out:
+        for pattern in data.removeprefix(b"\xef\xbb\xbf").split(b"\n"):
+            rg.remaining()
+            pattern = pattern.rstrip(b"\r")
+            if not pattern.strip() or pattern.startswith(b"#"):
                 continue
-            data = _read_small(path, info)
-            if data is None or b"!" in data:
-                # Deny files by default, leaving directories open for traversal.
-                with TemporaryDirectory() as tmp:
-                    deny = Path(tmp) / "files"
-                    deny.write_bytes(b"*\n!*/\n")
-                    flags = ("--no-ignore-vcs", "--ignore-file", str(deny))
-                    return _workspace_walk(rg, outer, target, hidden, glob, flags=flags)
-        if parent == outer:
-            break
-    return set()
+            negative = pattern.startswith(b"!")
+            pattern = pattern.removeprefix(b"!")
+            # Basenames match at every depth. A trailing slash only marks a directory.
+            recursive = b"/" not in pattern.removesuffix(b"/")
+            line = (b"!" if negative else b"") + prefix + (b"**/" if recursive else b"")
+            line += pattern.removeprefix(b"/") + b"\n"
+            if len(line) > rg.left:
+                raise _Incomplete("Parent ignore exceptions exceeded the search budget.")
+            rg.left -= len(line)
+            out.write(line)
+    return dest
+
+
+def _shared_paths(rg, root, outer, target, explicit, glob, shared, use_global, candidates=None):
+    # Keep Git's default global file below shared rules in both walks.
+    global_file = None
+    if use_global:
+        config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+        path = config / "git/ignore"
+        if path.is_absolute() and path.is_file():
+            global_file = path
+
+    def walk(base, exclude, default):
+        flags = ("--no-ignore-parent", "--no-ignore-global")
+        if default:
+            flags += ("--ignore-file", str(default))
+        return _workspace_walk(rg, base, target, explicit, glob, candidates, flags=flags, shared=exclude)
+
+    eligible = walk(root, shared, global_file)
+    if outer is not None:
+        # Parent exceptions must act during traversal, before a pruned
+        # directory can contribute either filenames or nested ignore rules.
+        prefix = os.fsencode("/" + "/".join(map(_literal_glob, root.relative_to(outer).parts)) + "/")
+        with TemporaryDirectory() as tmp:
+            exclude = _rebased_rules(rg, shared, prefix, Path(tmp) / "exclude")
+            default = global_file and _rebased_rules(rg, global_file, prefix, Path(tmp) / "global")
+            eligible |= walk(outer, exclude, default)
+    return {p for p in eligible if p.is_relative_to(target)}
 
 
 def _files(rg, cwd, *args, paths=(".",), shared=None):
@@ -394,7 +410,7 @@ def _workspace_walk(rg, root, target, hidden, glob=None, candidates=None, *, fla
 
     def walk(*extra):
         if candidates is not None:
-            return _restricted(rg, root, target, candidates, *opts, *extra)
+            return _restricted(rg, root, target, candidates, *opts, *extra, shared=shared)
         return _files(rg, root, *opts, *extra, *_prune(parts), shared=shared)
 
     # Naming a hidden directory makes its ancestors visible, not its hidden children.
@@ -510,7 +526,7 @@ def _positive_files(rg, target, eligible, glob):
     return eligible & named, pending
 
 
-def _restricted(rg, root, target, eligible, *flags):
+def _restricted(rg, root, target, eligible, *flags, shared=None):
     """Walk only directories leading to already eligible files."""
     if not eligible:
         return set()
@@ -533,7 +549,7 @@ def _restricted(rg, root, target, eligible, *flags):
                     if size > _GLOB_LIMIT:
                         raise _FilterLimit("Too many directory filters.")
                     opts.extend(("--glob", rule))
-    return eligible & _files(rg, root, *flags, *opts)
+    return eligible & _files(rg, root, *flags, *opts, shared=shared)
 
 
 def _outer_group(rg, outer, parent, candidates, flags):
@@ -886,10 +902,13 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
             # A positive glob already selects matching dotfiles in visible folders.
             yield from verified_batches(eligible)
             if pending:
-                recovered, partial = _workspace_paths(
-                    rg, root, outer, target, False, glob, pending, matches=matches
-                )
-                incomplete |= partial
+                if shared:
+                    recovered = _shared_paths(rg, root, outer, target, False, glob, shared, workspace is None, pending)
+                else:
+                    recovered, partial = _workspace_paths(
+                        rg, root, outer, target, False, glob, pending, matches=matches
+                    )
+                    incomplete |= partial
                 recovered &= pending
                 yield from verified_batches(recovered)
                 scope.update(recovered)
