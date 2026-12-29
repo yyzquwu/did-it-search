@@ -82,15 +82,27 @@ class AgentTests(unittest.TestCase):
             self.put(f"{i}.bin", "\0needle")
         result = diagnose_search(self.root, "needle")
         self.assertEqual(result["next_step"], {"action": "report_scoped_miss"})
-        self.assertEqual(result["summary"], "No match. Checked all searchable text files in scope. "
-                         "Skipped 5 ignored files, 1 hidden file, 5 binary files.")
+        self.assertEqual(result["summary"], "No match in the 1 text file searched. "
+                         "Skipped 5 ignored files, 2 hidden files, 5 binary files.")
+
+    def test_hidden_rules_count_only_when_skipped(self):
+        for name in (".gitignore", ".ignore", ".rgignore"):
+            self.put(name, "# rule")
+        self.put("a.py", "other")
+        self.put("b.py", "other")
+        result = diagnose_search(self.root, "needle")
+        self.assertEqual(result["summary"], "No match in the 2 text files searched. Skipped 3 hidden files.")
+        self.assertEqual(result["skipped_paths"], [])
+        self.assertNotIn("hidden", explain("needle", self.root)["detail"])
+        self.assertEqual(diagnose_search(self.root, "needle", glob="*.py")["summary"],
+                         "No match in the 2 text files searched.")
 
     def test_targeted_review_only(self):
         self.put(".github/workflows/test.yml")
         result = diagnose_search(self.root, "needle", glob="*.yml")
         self.assertEqual(result["next_step"], dict(action="review_exclusions", path=".github",
                                                    requires_approval=True))
-        self.assertIn("No searchable text files", result["summary"])
+        self.assertIn("No text files searched.", result["summary"])
         self.put(".editorconfig")
         self.put(".needle.py")
         self.assertEqual(diagnose_search(self.root, "needle")["next_step"]["path"], ".needle.py")
@@ -687,6 +699,15 @@ class AgentTests(unittest.TestCase):
     def test_outer_filters_exceed_spill_budget(self):
         self.put("inner/" + "a" * 50 + "/file.py", "needle excluded")
         self.check_outer_filter_fallback("", "Too many directory filters.")
+
+    @unittest.skipIf(os.name == "nt", "Windows disallows tabs in filenames")
+    def test_outer_limit_reports_single_file_retry(self):
+        self.outer_scope()
+        self.put("inner/" + "a" * 27 + "\t/file.py")
+        # The directory filters exceed the spill budget. The retry fits but contains a tab.
+        with patch("diditsearch.explain._GLOB_LIMIT", 2000):
+            result = self.check("partial", None, "narrow_scope", "inner", complete=False)
+        self.assertEqual(result["summary"], "Cannot encode directory filters as single-line globs.")
 
     @unittest.skipIf(os.name == "nt", "Windows disallows tabs in filenames")
     def test_outer_filters_cannot_encode_tabs(self):

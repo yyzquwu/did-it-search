@@ -737,8 +737,8 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                         rg.remaining()
                         try:
                             verified = _restricted(rg, outer, path, {path}, *flags)
-                        except _FilterLimit:
-                            filter_reason = reason
+                        except _FilterLimit as exc:
+                            filter_reason = exc if matches is not None else reason
                             continue
                         if not verified:
                             if path.is_file():
@@ -807,7 +807,8 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                         hidden_paths -= local
                     skipped.update(dict.fromkeys(hidden_paths, "hidden"))
                     examples = _sample(base, all_selected, skipped, binaries, rg.remaining)
-                hidden = len(hidden_paths)
+                # Agent totals include hidden rule files omitted from examples.
+                hidden = len(all_selected) - len(selected) if matches is not None else len(hidden_paths)
             elif not selected and Path(target.name) not in _CONTROL_NAMES:
                 examples = [_skip(base, target, "excluded")]
             rg.remaining()

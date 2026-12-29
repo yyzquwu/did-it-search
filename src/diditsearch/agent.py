@@ -39,12 +39,14 @@ def _summary(report, matches):
     if not report["coverage_complete"]:
         warning = "There may be more matches." if report["status"] == "matched" else ""
         return " ".join(filter(None, (warning, matches.limit)))
-    if not report["files_searched"]:
-        message = "No searchable text files in scope."
+    searched = report["files_searched"]
+    files = f"{searched} text file{'s' if searched != 1 else ''}"
+    if not searched:
+        message = "No text files searched."
     elif report["status"] == "matched":
-        message = "Checked all searchable text files in scope."
+        message = f"Match found. Searched {files}."
     else:
-        message = "No match. Checked all searchable text files in scope."
+        message = f"No match in the {files} searched."
     counts = [f"{n} {kind} file{'s' if n != 1 else ''}"
               for kind, n in matches.skipped_counts.items() if n]
     return message + (" Skipped " + ", ".join(counts) + "." if counts else "")

@@ -48,6 +48,8 @@ class AgentCliTests(unittest.TestCase):
             self.assertIn("Ask before reviewing the rule", description)
             self.assertIn("search a narrower path", description)
         self.assertIn("sampled skipped paths", tools[0]["description"])
+        self.assertIn("A miss only applies to searched text.", tools[0]["description"])
+        self.assertIn("coverage_complete=true and files_searched>0", tools[0]["description"])
         self.assertIn("output filter", tools[0]["description"])
         self.assertIn("coverage_complete=true means exclusions were accounted for in scope, "
                       "not that every file was searched.",
@@ -181,9 +183,9 @@ class AgentEvidenceTests(unittest.TestCase):
                                 matching_paths=["main.py"] if status == "matched" else [], next_step=step)
                 if status != "partial":
                     expected["skipped_paths_withheld"] = True
-                    message = {"matched": "Checked all searchable text files in scope.",
-                               "no_files": "No searchable text files in scope.",
-                               "no_match": "No match. Checked all searchable text files in scope."}
+                    message = {"matched": "Match found. Searched 1 text file.",
+                               "no_files": "No text files searched.",
+                               "no_match": "No match in the 1 text file searched."}
                     counts = "2 hidden files" if skipped else "1 hidden file"
                     expected["summary"] = f"{message[status]} Skipped {counts}."
                 self.assertEqual(result, expected)
