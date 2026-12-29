@@ -238,7 +238,7 @@ class ExplainTests(unittest.TestCase):
         self.put("visible.txt", b"other")
         for i in range(12):
             self.put(f".cache/long-generated-filename-{i}.txt", b"needle")
-        with patch("diditsearch.explain._OUTPUT_LIMIT", 180):
+        with patch("diditsearch.explain._OUTPUT_LIMIT", 500):
             report = self.report("no_match", 1)
         self.assertFalse(report["coverage_complete"])
         self.assertIn("output limit", report["detail"])
