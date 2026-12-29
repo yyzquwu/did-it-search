@@ -135,7 +135,8 @@ class _Ripgrep:
         for path in reversed(pending):
             if inside:
                 inside = not os.path.exists(os.path.join(path, ".git"))
-            elif os.path.isfile(os.path.join(path, "HEAD")):
+            elif (os.path.isfile(os.path.join(path, "HEAD"))
+                  and not os.path.exists(os.path.join(path, ".git"))):
                 root = Path(path)
                 inside = ((root / "commondir").is_file() and (root / "gitdir").is_file()
                           or (root / "objects").is_dir() and (root / "refs").is_dir() and (root / "config").is_file())
@@ -720,7 +721,6 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                 return _result("no_files", "No files were selected by the requested scope.", 0, coverage_complete=True)
         outer = None
         if (root / ".git").exists():
-            rg.metadata[str(root)] = False
             outer = next((p for p in reversed(root.parents)
                           if workspace is None or p.is_relative_to(workspace)
                           if (p / ".ignore").is_file() or (p / ".rgignore").is_file()), None)

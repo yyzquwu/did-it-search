@@ -167,6 +167,23 @@ class AgentTests(unittest.TestCase):
                         else:
                             self.assertEqual(explain("needle", self.root / path)["files_searched"], count)
 
+    def test_checkout_with_git_metadata_markers(self):
+        (self.root / ".git").mkdir()
+        self.put("nested/.git", "gitdir: ../.git\n")
+        for checkout in (self.root / "nested", self.root):
+            for name in ("HEAD", "config"):
+                (checkout / name).touch()
+            for name in ("objects", "refs"):
+                (checkout / name).mkdir()
+            hit = self.put(checkout / "src/hit.txt")
+            path = hit.relative_to(self.root)
+            for glob in (None, "*.txt"):
+                with self.subTest(path=path, glob=glob, interface="cli"):
+                    self.assertEqual(explain("needle", hit, glob)["status"], "matched")
+                with self.subTest(path=path, glob=glob, interface="agent"):
+                    result = diagnose_search(self.root, "needle", path, glob)
+                    self.assertEqual(result["matching_paths"], [path.as_posix()])
+
     @unittest.skipUnless(shutil.which("git"), "Git is unavailable")
     def test_git_metadata_outside_dot_git(self):
         admin = self.root / "admin"
