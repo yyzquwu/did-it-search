@@ -27,7 +27,7 @@ Use `--json` for automation. An unknown `files_searched` is `null`. Inspect up t
 | `explain` result | Exit | How I read it |
 | --- | ---: | --- |
 | `matched` | 0 | At least one text file matched. Other files may still have been skipped. |
-| `no_match` | 1 | The search finished without finding the literal in the searched text. |
+| `no_match` | 1 | No match was found in the searched text. If `coverage_complete` is false, narrow the scope before reporting a miss. |
 | `no_files` | 1 | The requested scope selected nothing. Check the glob and directory. |
 | `partial` | 2 | Check exclusions or resource limits before drawing a conclusion. |
 | `missing_path` or `error` | 2 | Check the path, dependencies and diagnostic. |
@@ -70,7 +70,7 @@ Only `pattern` is required. Literal matching is case-sensitive by default. Set `
 - **Git data.** Searches omit `.git` and recognize folders without their own `.git` that contain `objects` and `refs` directories, a `config` file and a regular `HEAD` starting with `ref: refs/` or containing a 40- or 64-digit hexadecimal ID. Detection can read up to 80 bytes from a regular `HEAD` file even when it is ignored. Recognized copies also disappear from counts and examples. Git can accept a symlinked `HEAD` or different spacing after `ref:` that lets searches include Git data.
 - **Time and size.** Searches default to five seconds. Try `--timeout 15` or narrow the scope if you reach 64 ripgrep processes or 4 MiB of output. A verified hit survives incomplete accounting. If an `rg` wrapper starts a child without `exec`, the child can outlive a timed-out search.
 - **Temporary files.** Large scans can store paths and filters in private temporary files. Directory filters have a 1 MiB limit. Nested ignore checks can create up to 256 empty placeholders. Abrupt termination can leave filenames on disk.
-- **Encoding.** Empty files count as searched. Ripgrep decodes UTF-16 with a BOM before the NUL check for binary data. Invalid UTF-8 can make a miss incomplete (`partial`) for non-ASCII literals or case-insensitive patterns containing S or K in either case (long s and Kelvin sign). For `review_encoding`, ask before retrying on a UTF-8 copy. If exclusion accounting hits a limit before the encoding check, the CLI can still return `no_match` (exit 1) with `coverage_complete: false`. Narrow the scope before reporting a miss. Misleading BOMs and legacy text with valid UTF-8 bytes can escape detection. Searches ignore `.gitattributes` encoding rules.
+- **Encoding.** Empty files count as searched. Ripgrep decodes UTF-16 with a BOM before the NUL check for binary data. Invalid UTF-8 can make a miss incomplete (`partial`) for non-ASCII literals or case-insensitive patterns containing S or K in either case (long s and Kelvin sign). For `review_encoding`, ask before retrying on a UTF-8 copy. If a limit prevents a required encoding check, the CLI returns `partial` (exit 2) with `coverage_complete: false`. Narrow the scope before reporting a miss. Misleading BOMs and legacy text with valid UTF-8 bytes can escape detection. Searches ignore `.gitattributes` encoding rules.
 
 ## Test a search tool
 

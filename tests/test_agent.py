@@ -887,6 +887,15 @@ class AgentTests(unittest.TestCase):
             result = self.check("matched", 1, "report_match", "src", "caller.py")
         self.assertEqual(result["matching_paths"], ["src/caller.py"])
 
+    def test_glob_counts_selected_rule_in_hidden_folder(self):
+        for i in range(512):
+            self.put(f"f{i}.py", "other")
+        self.put(".hidden/.gitignore", "")
+        self.put(".hidden/other.py")
+        result = self.check("no_match", 512, "report_scoped_miss", glob="{*.py,.gitignore}")
+        self.assertEqual(result["summary"], "No match in the 512 text files searched. Skipped 2 hidden or ignored files.")
+        self.assertEqual(result["skipped_paths"], [{"path": ".hidden", "kind": "hidden", "is_dir": True}])
+
     def test_large_ignored_siblings_do_not_spend_the_glob_search_budget(self):
         self.put(".gitignore", "src/cache-*/\n")
         self.put("src/caller.py")

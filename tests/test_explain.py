@@ -137,6 +137,14 @@ class ExplainTests(unittest.TestCase):
         self.check("error", None, path="repo", glob="[")
         self.check("error", None, pattern="bad\0pattern")
 
+    def test_spaces_only_glob_preserves_hidden_inventory(self):
+        self.put("visible.py", b"other")
+        self.put(".hidden/other.py", b"needle")
+        with patch("diditsearch.explain._LARGE_TREE", 1):
+            report = self.report("no_match", 1, glob="   ")
+        self.assertIn("1 hidden", report["detail"])
+        self.assertEqual(report["skipped_paths"], [self.skip(".hidden", "hidden", True)])
+
     def test_glob_and_explicit_paths_cannot_override_ignores(self):
         self.put(".gitignore", b"/repo/generated/\n/repo/ignored.ts\n")
         self.put("repo/generated/a.ts", b"needle")
@@ -320,6 +328,14 @@ class ExplainTests(unittest.TestCase):
             report = self.report("no_match", 1)
         self.assertFalse(report["coverage_complete"])
         self.assertIn("output limit", report["detail"])
+
+    def test_hidden_inventory_limit_prevents_encoding_check(self):
+        self.put("visible.txt", b"caf\xe9")
+        with patch("diditsearch.explain._PROCESS_LIMIT", 4):
+            report = self.report("partial", 1, "café")
+        self.assertFalse(report["coverage_complete"])
+        self.assertIn("Exclusion examples incomplete", report["detail"])
+        self.assertIn("encoding could not be checked", report["detail"])
 
     def test_hidden_directory_and_binary_are_reported_separately(self):
         self.put(".gitignore", b"other/\n")

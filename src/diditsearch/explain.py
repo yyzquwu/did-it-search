@@ -1121,7 +1121,12 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
     detail = "Found no literal match in the searched text files." if searched else "No eligible text files were searched."
     if matched:
         detail = "Found a literal match."
-    elif text_names and not extra_detail:
+    elif text_names and extra_detail:
+        encoding_note = "Text encoding could not be checked."
+        extra_detail += " " + encoding_note
+        if matches is not None:
+            matches.encoding_note = " ".join(filter(None, (encoding_note, matches.limit)))
+    elif text_names:
         try:
             encoding_note = _check_encoding(rg, base, text_names, use_config, config_failed)
         except (_Incomplete, _ConfigUnavailable, OSError) as exc:
