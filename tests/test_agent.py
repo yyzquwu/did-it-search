@@ -10,7 +10,9 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from diditsearch.agent import diagnose_search
-from diditsearch.explain import _explain, _git_head, _prune, _Ripgrep, explain
+from diditsearch.explain import (
+    _explain, _git_head, _prune, _REJECT_CONFIG, _REJECT_REQUIRE_GIT, _Ripgrep, explain,
+)
 
 
 class AgentTests(unittest.TestCase):
@@ -188,6 +190,82 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(result["next_step"], {"action": "check_search"})
         self.assertEqual(result["skipped_paths"], [{"path": "safe.txt", "kind": "ignored", "is_dir": False}])
         self.assertNotIn("private", json.dumps(result))
+
+    def test_normal_search_does_not_probe_version(self):
+        self.put("app.py")
+        with patch("diditsearch.explain._check_ripgrep_version") as probe:
+            self.assertEqual(diagnose_search(self.root, "needle")["status"], "matched")
+            self.assertEqual(explain("absent", self.root)["status"], "no_match")
+            probe.assert_not_called()
+
+    def test_unsupported_ripgrep_on_failed_listing(self):
+        for failure, version in (
+            ((1, b"", _REJECT_CONFIG), "0.7.1"),
+            ((1, b"", _REJECT_REQUIRE_GIT), "0.10.0"),
+            ((2, b"", _REJECT_REQUIRE_GIT + b"\n"), "11.0.2"),
+            ((0, b"", b"private/commondir: No such file or directory (os error 2)\n"), "12.0.0"),
+            ((0, b"", b"repo\\commondir: The system cannot find the file specified. (os error 2)\r\n"), "12.0.0"),
+        ):
+            banner = f"ripgrep {version} (rev abc)\nprivate build details".encode()
+            with self.subTest(version=version), patch.object(_Ripgrep, "run", side_effect=[
+                failure, (0, banner, b""), failure, (0, banner, b"")
+            ]) as run:
+                result = diagnose_search(self.root, "needle")
+                self.assertEqual(run.call_args.args[1:], ("--version",))
+                self.assertEqual(result["status"], "error")
+                self.assertEqual(result["next_step"], {"action": "check_ripgrep"})
+                message = f"Found ripgrep {version}. Install ripgrep 12.0.1 or later."
+                self.assertEqual(result["summary"], message)
+                self.assertEqual(explain("needle", self.root)["detail"], message)
+
+    def test_mixed_ripgrep_diagnostics_do_not_probe_version(self):
+        for error in (
+            b"EACCES (os error 13)", b"permission denied", "Accès refusé".encode(),
+            b"Access is denied.", b"Operation not permitted", b"Permission denied",
+        ):
+            for diagnostic in (_REJECT_CONFIG, _REJECT_REQUIRE_GIT, _REJECT_REQUIRE_GIT + b"\n",
+                               b"repo/commondir: missing (os error 2)\n"):
+                err = diagnostic + b"denied: " + error + b"\n"
+                with self.subTest(err=err), patch.object(_Ripgrep, "run", return_value=(2, b"", err)) as run:
+                    self.check("partial", None, "narrow_scope", complete=False)
+                    run.assert_called_once()
+
+    def test_listing_failure_requires_verified_old_version(self):
+        for banner in (b"ripgrep 12.0.1", b"ripgrep 11.0.private", b"private"):
+            with self.subTest(banner=banner), patch.object(_Ripgrep, "run", side_effect=[
+                (2, b"", _REJECT_REQUIRE_GIT), (0, banner, b"")
+            ]):
+                result = self.check("partial", None, "narrow_scope", complete=False)
+                self.assertNotIn("private", json.dumps(result))
+
+    def test_unreadable_ignored_directory_preserves_hit_on_old_ripgrep(self):
+        self.put("visible.txt")
+        self.put(".ignore", "ignored/\n")
+        self.put("ignored/other.txt")
+        original = _Ripgrep.run
+
+        def run(rg, cwd, *args, **kwargs):
+            if args == ("--version",):
+                return 0, b"ripgrep 12.0.0", b""
+            if "--files" in args and "--no-ignore" in args:
+                return 2, b"visible.txt\0", diagnostic
+            return original(rg, cwd, *args, **kwargs)
+
+        for diagnostic, probe in (
+            (b"./ignored: Permission denied (os error 13)", False),
+            (b"error: Found argument '--other'", False),
+            (b".git/commondir: No such file or directory\n./ignored: Permission denied", False),
+            (b"./ignored/commondir: Permission denied (os error 13)", False),
+            (b".git/commondir: No such file or directory (os error 2)", True),
+        ):
+            with self.subTest(diagnostic=diagnostic), patch.object(_Ripgrep, "run", autospec=True,
+                                                                  side_effect=run) as calls:
+                result = self.check("matched", 1, "report_match", complete=False)
+                self.assertEqual(result["matching_paths"], ["visible.txt"])
+                report = explain("needle", self.root)
+                self.assertEqual(report["status"], "matched")
+                self.assertFalse(report["coverage_complete"])
+                self.assertEqual(any("--version" in c.args for c in calls.call_args_list), probe)
 
     def test_missing_executable(self):
         with patch("diditsearch.agent._rg_path", return_value=None):

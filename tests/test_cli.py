@@ -48,6 +48,31 @@ class CliTests(unittest.TestCase):
             self.assertEqual(self.run_cli("fixtures", str(dest)).returncode, 2)
             self.assertEqual(sentinel.read_bytes(), b"preserve")
 
+    @unittest.skipUnless(os.name == "posix", "POSIX rg shim")
+    def test_old_ripgrep_demo_and_empty_glob(self):
+        from diditsearch.agent import diagnose_search
+        from diditsearch.explain import _REJECT_REQUIRE_GIT
+
+        with TemporaryDirectory() as tmp:
+            rg = Path(tmp, "rg")
+            Path(tmp, "rejection").write_bytes(_REJECT_REQUIRE_GIT + b"\n")
+            rg.write_text(
+                '#!/bin/sh\n'
+                'case "$*" in\n'
+                '  --version) echo "ripgrep 11.0.2" ;;\n'
+                '  *--no-require-git*) cat "${0%/*}/rejection" >&2; exit 2 ;;\n'
+                '  *) exit 1 ;;\n'
+                'esac\n'
+            )
+            rg.chmod(0o755)
+            with patch.dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"]):
+                result = diagnose_search(tmp, "missing", glob="*.rs")
+                self.assertEqual(result["next_step"], {"action": "check_ripgrep"})
+                for args in (("demo",), ("explain", "missing", ".")):
+                    run = self.run_cli(*args, cwd=tmp)
+                    self.assertEqual(run.returncode, 2)
+                    self.assertIn(b"Found ripgrep 11.0.2. Install ripgrep 12.0.1 or later.", run.stderr)
+
     def test_installed_demo_walks_through_a_temporary_repository(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

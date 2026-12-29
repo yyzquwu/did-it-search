@@ -64,6 +64,7 @@ class _Matches:
         self.case_hit = False
         self.glob_hit = False
         self.ignore_parse_error = False
+        self.ripgrep_error = None
         self.encoding_note = None
         self.limit = None
         self.skipped_counts = {}
@@ -78,6 +79,10 @@ class _Matches:
 
 class _Incomplete(Exception):
     pass
+
+
+class _UnsupportedRipgrep(_Incomplete):
+    """An incompatible listing cannot invalidate a previously verified hit."""
 
 
 class _Limit(_Incomplete):
@@ -218,7 +223,8 @@ class _Ripgrep:
                     raise _FilterLimit("Search scope exceeded the command-line size limit.")
                 return self._long_listing(cwd, args)
             raise _Limit("Search scope exceeded the command-line size limit.")
-        command, env = self.command, None
+        command = self.command[:1] if args == ("--version",) else self.command
+        env = None
         if config is not None:
             command = tuple(arg for arg in command if arg != "--no-config")
             env = dict(os.environ, RIPGREP_CONFIG_PATH=str(config))
@@ -333,6 +339,51 @@ def _names(output):
     return {Path(name) for name in os.fsdecode(bytes(output)).split("\0") if name}
 
 
+# Exact stderr from rg 0.7.1 and 0.10.0. Versions 11.0.1 and 11.0.2
+# append one more newline. Extra diagnostics must keep the original failure.
+_REJECT_CONFIG = (
+    b"error: Found argument '--no-config' which wasn't expected, or isn't valid in this context\n"
+    b"\n"
+    b"USAGE:\n"
+    b"    \n"
+    b"    rg [options] PATTERN [path ...]\n"
+    b"    rg [options] [-e PATTERN ...] [-f FILE ...] [path ...]\n"
+    b"    rg [options] --files [path ...]\n"
+    b"    rg [options] --type-list\n"
+    b"\n"
+    b"For more information try --help\n"
+)
+_REJECT_REQUIRE_GIT = (
+    b"error: Found argument '--no-require-git' which wasn't expected, or isn't valid in this context\n"
+    b"\tDid you mean --no-ignore-parent?\n"
+    b"\n"
+    b"USAGE:\n"
+    b"    \n"
+    b"    rg [OPTIONS] PATTERN [PATH ...]\n"
+    b"    rg [OPTIONS] [-e PATTERN ...] [-f PATTERNFILE ...] [PATH ...]\n"
+    b"    rg [OPTIONS] --files [PATH ...]\n"
+    b"    rg [OPTIONS] --type-list\n"
+    b"    command | rg [OPTIONS] PATTERN\n"
+    b"\n"
+    b"For more information try --help\n"
+)
+_REJECTIONS = (_REJECT_CONFIG, _REJECT_REQUIRE_GIT, _REJECT_REQUIRE_GIT + b"\n")
+_MISSING_COMMONDIR = re.compile(rb"(?:.*[\\/])?commondir: .* \(os error 2\)")
+
+
+def _check_ripgrep_version(rg, cwd, err):
+    lines = err.splitlines()
+    if err not in _REJECTIONS and not (lines and all(map(_MISSING_COMMONDIR.fullmatch, lines))):
+        return
+    try:
+        code, out, _ = rg.run(cwd, "--version")
+    except (OSError, _Incomplete):
+        return
+    version = re.match(rb"ripgrep ([0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5})(?=\s|$)", out)
+    if code == 0 and version and tuple(map(int, version[1].split(b"."))) < (12, 0, 1):
+        raise _UnsupportedRipgrep(f"Found ripgrep {version[1].decode()}. Install ripgrep 12.0.1 or later.")
+
+
 def _files(rg, cwd, *args, paths=(".",)):
     code, out, err = rg.run(cwd, *_LIST, *args, *_METADATA, "--", *paths)
     if err.startswith((b"error parsing glob", b"rg: error parsing glob")):
@@ -343,6 +394,7 @@ def _files(rg, cwd, *args, paths=(".",)):
             _IGNORE_WARNING.fullmatch(line) for line in err.splitlines()
         ):
             raise _IgnoreParseError(message)
+        _check_ripgrep_version(rg, cwd, err)
         raise _Incomplete(message)
     files = (cwd / name for name in os.fsdecode(bytes(out)).split("\0") if name)
     return {p for p in files if not rg.in_metadata(os.path.dirname(p))}
@@ -923,8 +975,8 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         elif explicit and not _has_extension_file(target, glob):
             # A quiet name-only probe can prove a glob empty without printing
             # every unrelated filename. Include hidden and ignored candidates.
-            code, _, err = rg.run(target, *_LIST, "--quiet", "--no-ignore", "--hidden", *glob_args,
-                                 *_METADATA, "--", ".")
+            code, _, err = rg.run(target, *_LIST, "--quiet", "--no-ignore", "--no-require-git",
+                                  "--hidden", *glob_args, *_METADATA, "--", ".")
             if code == 1 and not err:
                 return _result("no_files", "No files were selected by the requested scope.", 0, coverage_complete=True)
         outer = None
@@ -1168,6 +1220,10 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         detail = "The search scope changed during the search." + _skip_note(ignored, hidden, binary)
         return _result("matched" if matched else "partial", detail, count, skipped_paths=examples)
     except _Incomplete as exc:
+        if isinstance(exc, _UnsupportedRipgrep) and not matched:
+            if matches is not None:
+                matches.ripgrep_error = str(exc)
+            return _result("error", str(exc), skipped_paths=examples)
         _record_incomplete(matches, exc)
         detail = f"Found a literal match. {exc}" if matched else str(exc)
         return _result("matched" if matched else "partial", detail + _skip_note(ignored, hidden, binary), count,

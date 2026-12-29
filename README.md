@@ -6,7 +6,7 @@ Keep ripgrep as your default for everyday searches. Use Did It Search? to count 
 
 ## Install and try it
 
-Put [ripgrep](https://github.com/BurntSushi/ripgrep#installation) on PATH. With Git and `uvx`, run the demo from any directory. For a persistent install, use Python 3.11+ and `python -m pip install did-it-search==0.9.0`.
+Put [ripgrep](https://github.com/BurntSushi/ripgrep#installation) 12.0.1 or later on PATH. With Git and `uvx`, run the demo from any directory. For a persistent install, use Python 3.11+ and `python -m pip install did-it-search==0.9.0`.
 
 ```sh
 uvx did-it-search demo
@@ -74,7 +74,7 @@ Only `pattern` is required. Literal matching is case-sensitive by default. Set `
 
 ## Search limits
 
-- **Scope.** Use a trusted, stable workspace. Files can change during a scan. Agent searches exclude links, junctions, rules above the root and global excludes. Naming a file or using a positive glob still respects ignore rules. Name a hidden directory directly to inspect it.
+- **Scope.** Use a trusted, stable workspace. Files can change during a scan. Agent searches exclude links, junctions, rules above the root and global excludes. Naming a file or using a positive glob still respects ignore rules. Name a hidden directory directly to inspect it. When `GIT_CONFIG_GLOBAL` or `GIT_CONFIG_SYSTEM` has a nonempty value, the CLI omits Git rule attribution because Git and ripgrep may read different ignore rules.
 - **Nested repositories.** A parent Git rule such as `*.py` can hide files in a separate repository when searching from the parent. The CLI can still miss them even when given the nested path. In agent calls, name the nested checkout directly with `path`. Parent `.ignore` rules still apply. Shared `info/exclude` rules depend on ripgrep discovery.
 - **Git data.** Searches omit `.git` and recognize folders without their own `.git` that contain `objects` and `refs` directories, a `config` file and a regular `HEAD` starting with `ref: refs/` or containing a 40- or 64-digit hexadecimal ID. Detection can read up to 80 bytes from a regular `HEAD` file even when it is ignored. Recognized copies also disappear from counts and examples. Git can accept a symlinked `HEAD` or different spacing after `ref:` that lets searches include Git data.
 - **Time and size.** Searches default to five seconds. Try `--timeout 15` or narrow the scope if you reach 64 ripgrep processes or 4 MiB of output. A verified hit survives incomplete accounting. If an `rg` wrapper starts a child without `exec`, the child can outlive a timed-out search.
@@ -85,13 +85,15 @@ Only `pattern` is required. Literal matching is case-sensitive by default. Set `
 
 I use the fixtures to check both sides of a change. A fix that finds a missing caller by searching a broader directory can also return a match outside the requested scope.
 
+Run adapter examples from the Did It Search source tree.
+
 ```sh
 did-it-search check
 did-it-search check --json --adapter examples/plain_rg.py
 did-it-search fixtures search-fixtures
 ```
 
-The reference passes all eight cases. The plain ripgrep adapter passes four and exits `1`. The last command writes the repositories and `cases.json` to a new directory for inspection. See the [adapter protocol](#adapter-protocol) to connect your own search tool. Run adapter examples from the Did It Search source tree. You can also invoke the CLI as `python -m diditsearch`.
+The reference passes all eight cases. The plain ripgrep adapter passes four and exits `1`. The last command writes the repositories and `cases.json` to a new directory for inspection. See the [adapter protocol](#adapter-protocol) to connect your own search tool. You can also invoke the CLI as `python -m diditsearch`.
 
 The fixtures cover hits, misses, missing paths, empty globs, ignored and binary files, and directory globs with a decoy.
 

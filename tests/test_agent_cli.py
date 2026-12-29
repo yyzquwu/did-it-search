@@ -31,7 +31,8 @@ class AgentCliTests(unittest.TestCase):
 
         with patch.dict(sys.modules, {"mcp.server": None}), self.assertRaises(SystemExit) as error:
             asyncio.run(_serve(self.root))
-        self.assertEqual(str(error.exception), 'Install the MCP extra with python -m pip install "did-it-search[mcp]"')
+        for launcher in ("python -m pip install", "pipx install --force", "uvx use --from"):
+            self.assertIn(f'{launcher} "did-it-search[mcp]"', str(error.exception))
 
     def test_json_and_discovery(self):
         def cli(*args, data=b""):
@@ -55,6 +56,12 @@ class AgentCliTests(unittest.TestCase):
             self.assertIn("folder the glob does not select", description)
             self.assertIn("Ask before reviewing the rule", description)
             self.assertIn("search a narrower path", description)
+        description = tools[0]["description"]
+        self.assertLessEqual(len(description), 920)
+        self.assertIn("absence does not mean every skipped name is listed", description)
+        self.assertIn("matching_files counts distinct matching file paths", description)
+        self.assertIn("Hard links count separately", description)
+        self.assertIn("lower bound when coverage_complete is false", description)
         self.assertIn("sampled skipped paths", tools[0]["description"])
         self.assertIn("A miss only applies to searched text.", tools[0]["description"])
         self.assertIn("coverage_complete=true and files_searched>0", tools[0]["description"])
