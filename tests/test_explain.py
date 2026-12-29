@@ -86,6 +86,15 @@ class ExplainTests(unittest.TestCase):
         self.assertEqual(report["status"], "partial")
         self.assertFalse(report["coverage_complete"])
 
+    def test_validation_never_spends_the_literal_search_budget(self):
+        path = self.put("a.txt", b"\xff" + "café".encode())
+        with patch("diditsearch.explain._PROCESS_LIMIT", 3):
+            self.assertEqual(explain("café", path)["status"], "matched")
+            miss = explain("中", path)
+            self.assertEqual(miss["status"], "partial")
+            self.assertFalse(miss["coverage_complete"])
+            self.assertIn("process limit", miss["detail"])
+
     def test_literal_case_and_exact_count(self):
         self.put("plain.txt", b"-needle[.]\nsecond\n")
         self.put("empty.txt", b"")

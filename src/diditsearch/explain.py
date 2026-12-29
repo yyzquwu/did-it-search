@@ -131,12 +131,12 @@ class _Ripgrep:
                     out.write(f"--glob={glob}\n")
             return self.run(cwd, *flags, config=config)
 
-    def run(self, cwd, *args, config=None):
+    def run(self, cwd, *args, config=None, arg_limit=None):
         self.remaining()
         if not self.runs:
             raise _Incomplete("Search exceeded its ripgrep process limit.")
         size = _arg_size((*self.command, *args))
-        if size > _ARG_LIMIT:
+        if size > (arg_limit or _ARG_LIMIT):
             if config is None and args[:2] == _LIST and "--glob" in args:
                 if size > _GLOB_LIMIT:
                     raise _FilterLimit("Search scope exceeded the command-line size limit.")
@@ -668,7 +668,7 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         used_fallback = False
         # Unicode simple case folding includes long s and the Kelvin sign.
         check_utf8 = not pattern.isascii() or (ignore_case and any(c in "sSkK" for c in pattern))
-        invalid_utf8 = False
+        text_batches = []
 
         def record_binary(batch, text):
             nonlocal binary, binaries, examples
@@ -679,23 +679,10 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
             examples = [_skip(base, name, "binary") for name in binaries]
 
         def scan(batch, *, grouped=False):
-            nonlocal incomplete, matched, searched, invalid_utf8
-            # A Unicode regex can span the entire line only if every byte
-            # decodes. Check for NUL in the same pass, after rg's BOM handling.
-            validate = check_utf8 and not (invalid_utf8 or matched)
-            probe = ("--invert-match", "--line-regexp", "-e", r"[^\x00]*") if validate else ("-e", r"\x00")
-            code, out, err = rg.run(base, *_SCAN, "--text", "--files-without-match", *probe, "--", *batch)
+            nonlocal incomplete, matched, searched
+            code, out, err = rg.run(base, *_SCAN, "--text", "--files-without-match", "-e", r"\x00", "--", *batch)
             text = _names(out)
             clean = code in (0, 1) and not err
-            invalid = False
-            if validate and clean and len(text) < len(batch):
-                # Only suspect files need a second pass to distinguish binary
-                # exclusions from text that must still be searched for hits.
-                suspect = [name for name in batch if Path(name) not in text]
-                code, out, err = rg.run(base, *_SCAN, "--text", "--files-without-match", "-e", r"\x00", "--", *suspect)
-                clean = code in (0, 1) and not err
-                invalid = bool(out)
-                text.update(_names(out))
             if not clean:
                 if grouped:
                     raise _Incomplete("Incomplete binary check.")
@@ -713,7 +700,8 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                 if matches is not None and hits:
                     matches.add(base, hits)
                 searched += len(paths)
-                invalid_utf8 |= invalid
+                if check_utf8 and not matched:
+                    text_batches.append(paths)
                 incomplete |= not clean
             if grouped:
                 record_binary(batch, text)
@@ -722,7 +710,7 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         def fallback(files, flags, reason):
             nonlocal filter_reason, incomplete
             # Finish the first probe before planning ahead. Grow only on success:
-            # a failed group adds one listing and up to three scans before retry.
+            # a failed group adds at most one listing and two scans before retry.
             for parent, paths in groupby(sorted(files), key=lambda p: p.parent):
                 size = 1
                 while group := list(islice(paths, size)):
@@ -796,6 +784,24 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         if filter_reason:
             raise _Incomplete(filter_reason)
         count = searched
+        invalid_utf8 = False
+        if not matched and text_batches:
+            # Validate only after all hits have had the full search budget.
+            # A Unicode dot can span a whole line only if every byte decodes.
+            # Combine up to four batches on POSIX (96 KB). Windows needs the
+            # original command-line bound.
+            group_size = 1 if os.name == "nt" else 4
+            groups = iter(text_batches)
+            while group := list(islice(groups, group_size)):
+                code, out, err = rg.run(
+                    base, *_SCAN, "--text", "--invert-match", "--line-regexp", "--files-with-matches",
+                    "-e", ".*", "--", *chain.from_iterable(group), arg_limit=group_size * _ARG_LIMIT,
+                )
+                if code not in (0, 1) or err:
+                    raise _Incomplete("Incomplete UTF-8 check.")
+                if out:
+                    invalid_utf8 = True
+                    break
         # Count excluded names after searching so a large ignored tree cannot hide a verified hit.
         selected = scope | _selected(rg, target, directory, glob) if directory else scope
         skipped = dict.fromkeys(selected - eligible, "ignored")
