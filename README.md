@@ -52,6 +52,8 @@ Add `--json` for automation. `files_searched` is `null` if the count is unknown.
 - **Hidden and binary files.** To inspect a hidden directory such as `.github/workflows`, name it directly. Eligible empty files count as searched. Binary detection looks for NUL bytes after ripgrep decodes the input.
 - **Large trees.** The default time budget is five seconds. Try `--timeout 15` for a longer search. Narrow the path if counting exclusions exhausts the 4 MiB output or process budget. A confirmed match survives an incomplete count.
 
+**In this checkout (unreleased)**, the tool skips Git metadata, including fixtures with `HEAD`, `config`, `objects` and `refs`. A nested `.git` file or directory starts a new checkout. Shared `info/exclude` rules in linked worktrees and submodules still depend on ripgrep’s own discovery.
+
 ## Use it from an agent
 
 Try `diagnose_search` in an empty directory with ripgrep on PATH.

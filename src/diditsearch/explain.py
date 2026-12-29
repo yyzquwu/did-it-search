@@ -123,6 +123,7 @@ def _rg_path():
 
 class _Ripgrep:
     def __init__(self, deadline, executable):
+        self.metadata = {}
         self.deadline = deadline
         self.left = _OUTPUT_LIMIT
         self.runs = _PROCESS_LIMIT
@@ -131,6 +132,29 @@ class _Ripgrep:
         if not executable:
             raise ValueError("ripgrep (rg) must be available on PATH.")
         self.command = (os.path.abspath(executable), "--no-config", "--no-follow", "--threads=1")
+
+    def in_metadata(self, directory):
+        # Cache each directory across listings. A checkout inside a bare
+        # repository starts a new source tree, even below a metadata folder.
+        pending = []
+        while directory not in self.metadata:
+            self.remaining()
+            pending.append(directory)
+            parent = os.path.dirname(directory)
+            if directory == parent:
+                break
+            directory = parent
+        inside = self.metadata.get(directory, False)
+        for path in reversed(pending):
+            if inside:
+                inside = not os.path.exists(os.path.join(path, ".git"))
+            elif (os.path.isfile(os.path.join(path, "HEAD"))
+                  and not os.path.exists(os.path.join(path, ".git"))):
+                root = Path(path)
+                inside = ((root / "commondir").is_file() and (root / "gitdir").is_file()
+                          or (root / "objects").is_dir() and (root / "refs").is_dir() and (root / "config").is_file())
+            self.metadata[path] = inside
+        return inside
 
     def remaining(self):
         remaining = self.deadline - time.monotonic()
@@ -291,7 +315,8 @@ def _files(rg, cwd, *args, paths=(".",)):
         ):
             raise _IgnoreParseError(message)
         raise _Incomplete(message)
-    return {cwd / name for name in os.fsdecode(bytes(out)).split("\0") if name}
+    files = (cwd / name for name in os.fsdecode(bytes(out)).split("\0") if name)
+    return {p for p in files if not rg.in_metadata(os.path.dirname(p))}
 
 
 def _selected(rg, target, directory, glob, workspace=None):
@@ -600,7 +625,7 @@ def _inventory(rg, target, suffix, known, *, hidden=False):
     known_names = set(map(str, known))
     prefix = len(os.fsencode(target))
     left = _OUTPUT_LIMIT
-    stack = [target]
+    stack = [str(target)]
     while stack:
         parent = stack.pop()
         with os.scandir(parent) as entries:
@@ -616,14 +641,14 @@ def _inventory(rg, target, suffix, known, *, hidden=False):
                 if dot and not (hidden or included):
                     continue
                 if entry.is_dir(follow_symlinks=False):
-                    stack.append(parent / entry.name)
+                    stack.append(entry.path)
                 elif (not suffix or included) and entry.is_file(follow_symlinks=False):
-                    if entry.path in known_names:
+                    if entry.path in known_names or rg.in_metadata(parent):
                         continue
                     left -= len(os.fsencode(entry.path)) - prefix + 2
                     if left < 0:
                         raise _Limit("Search exceeded its inventory limit.")
-                    files.add(parent / entry.name)
+                    files.add(Path(entry.path))
     return files
 
 
@@ -779,6 +804,8 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         root = _walk_root(base, workspace)
         glob_args = ("--glob", glob) if glob is not None else ()
         explicit = not directory or bool(glob and not glob.startswith(("!", "#") if workspace else "!"))
+        if not directory and rg.in_metadata(str(base)):
+            return _result("no_files", "Git metadata is outside the search scope.", 0, coverage_complete=True)
         scope = set()
         if not directory:
             scope = _selected(rg, target, False, glob, workspace)
