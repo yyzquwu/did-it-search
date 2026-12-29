@@ -124,7 +124,6 @@ def _rg_path():
 class _Ripgrep:
     def __init__(self, deadline, executable):
         self.metadata = {}
-        self.shared = {}
         self.deadline = deadline
         self.left = _OUTPUT_LIMIT
         self.runs = _PROCESS_LIMIT
@@ -305,48 +304,7 @@ def _names(output):
     return {Path(name) for name in os.fsdecode(bytes(output)).split("\0") if name}
 
 
-def _shared_exclude(root, rg):
-    from .evidence_rules import _ignore_data_safe, _read_small, _stat
-
-    admin = root
-    try:
-        for name, prefix in ((".git", b"gitdir: "), ("commondir", b"")):
-            pointer = admin / name
-            info = _stat(pointer)
-            if name == "commondir" and info is None:
-                break
-            data = _read_small(pointer, info)
-            if not data or not data.startswith(prefix):
-                return
-            admin = _path(admin / os.fsdecode(data.removeprefix(prefix).rstrip(b"\r\n")))
-        exclude = _path(admin / "info/exclude")
-        data = _read_small(exclude, _stat(exclude))
-        if not _ignore_data_safe(data) or not (admin / "HEAD").is_file():
-            return
-        rules = [line.removesuffix(b"\r") for line in data.removeprefix(b"\xef\xbb\xbf").split(b"\n")
-                 if line.strip() and not line.startswith(b"#")]
-        if not rules or any(b"**" in rule or rule != rule.rstrip() for rule in rules):
-            return
-
-        # An outer --ignore-file also affects nested checkouts. Reserve time
-        # for normal discovery if this optional probe cannot finish.
-        deadline = rg.deadline
-        try:
-            rg.deadline -= rg.remaining() * 0.9
-            code, _, err = rg.run(root, *_LIST, "--quiet", "--hidden", "--no-ignore",
-                                  "--glob", "**/.git", "--glob", "**/.git/HEAD", "--glob", "!/.git", "--", ".")
-        finally:
-            rg.deadline = deadline
-        if code == 1 and not err:
-            return exclude
-    except (OSError, ValueError, _Limit):
-        return None
-
-
 def _files(rg, cwd, *args, paths=(".",)):
-    # Anchor shared rules at the checkout and leave --no-ignore accounting alone.
-    if "--no-require-git" in args and cwd in rg.shared:
-        args += ("--ignore-file", str(rg.shared[cwd]))
     code, out, err = rg.run(cwd, *_LIST, *args, *_METADATA, "--", *paths)
     if err.startswith((b"error parsing glob", b"rg: error parsing glob")):
         raise ValueError("Invalid ripgrep glob.")
@@ -667,7 +625,7 @@ def _inventory(rg, target, suffix, known, *, hidden=False):
     known_names = set(map(str, known))
     prefix = len(os.fsencode(target))
     left = _OUTPUT_LIMIT
-    stack = [target]
+    stack = [str(target)]
     while stack:
         parent = stack.pop()
         with os.scandir(parent) as entries:
@@ -683,14 +641,14 @@ def _inventory(rg, target, suffix, known, *, hidden=False):
                 if dot and not (hidden or included):
                     continue
                 if entry.is_dir(follow_symlinks=False):
-                    stack.append(parent / entry.name)
+                    stack.append(entry.path)
                 elif (not suffix or included) and entry.is_file(follow_symlinks=False):
-                    if entry.path in known_names or rg.in_metadata(str(parent)):
+                    if entry.path in known_names or rg.in_metadata(parent):
                         continue
                     left -= len(os.fsencode(entry.path)) - prefix + 2
                     if left < 0:
                         raise _Limit("Search exceeded its inventory limit.")
-                    files.add(parent / entry.name)
+                    files.add(Path(entry.path))
     return files
 
 
@@ -846,10 +804,14 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         root = _walk_root(base, workspace)
         glob_args = ("--glob", glob) if glob is not None else ()
         explicit = not directory or bool(glob and not glob.startswith(("!", "#") if workspace else "!"))
+        if not directory and rg.in_metadata(str(base)):
+            return _result("no_files", "Git metadata is outside the search scope.", 0, coverage_complete=True)
         scope = set()
         if not directory:
             scope = _selected(rg, target, False, glob, workspace)
-        elif workspace is not None and explicit:
+        elif workspace is None:
+            scope = _files(rg, target, "--no-require-git", *glob_args)
+        elif explicit:
             # A quiet name-only probe can prove a glob empty without printing
             # every unrelated filename. Include hidden and ignored candidates.
             code, _, err = rg.run(target, *_LIST, "--quiet", "--no-ignore", "--hidden", *glob_args,
@@ -857,19 +819,13 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
             if code == 1 and not err:
                 return _result("no_files", "No files were selected by the requested scope.", 0, coverage_complete=True)
         outer = None
-        if (root / ".git").exists():
+        if (scope or workspace is not None) and (root / ".git").exists():
             outer = next((p for p in reversed(root.parents)
                           if workspace is None or p.is_relative_to(workspace)
                           if (p / ".ignore").is_file() or (p / ".rgignore").is_file()), None)
-            if outer is None and (workspace is not None or glob is None) and (exclude := _shared_exclude(root, rg)):
-                rg.shared[root] = exclude
-        if not directory and rg.in_metadata(str(base)):
-            return _result("no_files", "Git metadata is outside the search scope.", 0, coverage_complete=True)
-        if directory and workspace is None and not rg.shared:
-            scope = _files(rg, target, "--no-require-git", *glob_args)
         incomplete = False
         pending = set()
-        if workspace is not None or rg.shared:
+        if workspace is not None:
             eligible, incomplete = _workspace_paths(
                 rg, root, outer, target, explicit, glob if directory else None, matches=matches
             )

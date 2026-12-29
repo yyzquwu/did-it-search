@@ -56,10 +56,7 @@ def _config_safe(path, keyword):
 
 
 def _ignore_safe(path, info):
-    return _ignore_data_safe(_read_small(path, info))
-
-
-def _ignore_data_safe(data):
+    data = _read_small(path, info)
     if data is None or b"\0" in data:
         return False
     try:

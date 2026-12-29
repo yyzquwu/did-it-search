@@ -9,162 +9,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from diditsearch.agent import diagnose_search
-from diditsearch.explain import _explain, _Limit, _prune, _Ripgrep, explain
-
-
-class SharedExcludeTests(unittest.TestCase):
-    def setUp(self):
-        base = Path(self.enterContext(TemporaryDirectory())).resolve()
-        self.workspace = base / "workspace"
-        self.tree = self.workspace / "tree"
-        self.tree.mkdir(parents=True)
-        admin = base / "private-admin"
-        self.exclude = admin / "info/exclude"
-        self.exclude.parent.mkdir(parents=True)
-        (admin / "HEAD").touch()
-        (self.tree / ".git").write_text("gitdir: ../../private-admin\n")
-        (self.tree / "hit.txt").write_text("needle")
-        self.global_file = base / "git/ignore"
-        self.global_file.parent.mkdir()
-        self.enterContext(patch.dict(os.environ, HOME=str(base), USERPROFILE=str(base), XDG_CONFIG_HOME=str(base)))
-
-    def test_cli_globs_use_normal_discovery_in_shared_subfolder(self):
-        self.exclude.write_text("/src/hit.txt\n")
-        src = self.tree / "src"
-        src.mkdir()
-        (self.tree / "hit.txt").rename(src / "hit.txt")
-        self.assertEqual(explain("needle", src, "!/hit.txt")["status"], "no_files")
-        self.assertEqual(explain("needle", src, "/hit.txt")["status"], "matched")
-        self.assertEqual(explain("needle", src, "*.txt")["status"], "matched")
-        self.assertEqual(diagnose_search(self.tree, "needle", "src", "*.txt")["matching_files"], 0)
-        (src / "nested").mkdir()
-        (src / "hit.txt").rename(src / "nested/hit.txt")
-        self.assertEqual(explain("needle", src, "!/")["status"], "matched")
-
-    def test_cli_empty_glob_before_shared_listing_limit(self):
-        self.exclude.write_text("*.tmp\n")
-        for index in range(30):
-            (self.tree / f"unrelated-{index}.txt").touch()
-        with patch("diditsearch.explain._OUTPUT_LIMIT", 256):
-            result = explain("needle", self.tree, "*.absent")
-        self.assertEqual(result["status"], "no_files")
-        self.assertTrue(result["coverage_complete"])
-
-    def test_ambiguous_shared_rules_use_normal_discovery(self):
-        def search():
-            return explain("needle", self.tree), diagnose_search(self.tree, "needle")
-
-        baseline = search()
-        self.exclude.write_bytes(b"*.{txt,js}\n")
-        self.assertEqual(search(), baseline)
-        for rule in (b"[z-a]", b"[a-z]*", b"file\\ name", b"hit.txt ", b"hit.txt\t", b"hit.txt\xc2\xa0", b"src/**", b"\xff"):
-            with self.subTest(rule=rule):
-                self.exclude.write_bytes(rule + b"\nhit.txt\n")
-                self.assertEqual(search(), baseline)
-
-    def test_unexpected_shared_warning_is_private_and_incomplete(self):
-        self.exclude.write_text("*.tmp\n")
-        run = _Ripgrep.run
-
-        def warn(rg, cwd, *args, **kwargs):
-            if "--ignore-file" in args:
-                return 0, b"", os.fsencode(self.exclude) + b": line 1: error parsing glob 'private-rule': invalid"
-            return run(rg, cwd, *args, **kwargs)
-
-        with patch.object(_Ripgrep, "run", warn):
-            for result in (explain("needle", self.tree), diagnose_search(self.tree, "needle")):
-                self.assertEqual(result["status"], "partial")
-                self.assertFalse(result["coverage_complete"])
-                self.assertNotIn("private-admin", json.dumps(result))
-                self.assertNotIn("private-rule", json.dumps(result))
-
-    def test_nested_checkout_disables_outer_shared_rules(self):
-        for directory, marker in (("pkg", ".git/HEAD"), ("deep/pkg", ".git")):
-            with self.subTest(marker=marker):
-                checkout = self.tree / directory
-                path = checkout / marker
-                path.parent.mkdir(parents=True)
-                path.write_text("gitdir: ../../private-admin\n")
-                (checkout / "src").mkdir()
-                (self.tree / "hit.txt").rename(checkout / "src/hit.txt")
-                self.exclude.write_text("*.txt\n")
-                self.assertEqual(explain("needle", self.tree)["status"], "matched")
-                result = diagnose_search(self.tree, "needle")
-                self.assertEqual(result["matching_paths"], [f"{directory}/src/hit.txt"])
-                (checkout / "src/hit.txt").rename(self.tree / "hit.txt")
-                shutil.rmtree(checkout)
-
-    def test_failed_checkout_probe_uses_normal_discovery(self):
-        run = _Ripgrep.run
-        self.exclude.write_text("*.txt\n")
-
-        def fail_probe(rg, cwd, *args, **kwargs):
-            if "--quiet" in args:
-                raise _Limit("probe limit")
-            return run(rg, cwd, *args, **kwargs)
-
-        with patch.object(_Ripgrep, "run", fail_probe):
-            self.assertEqual(explain("needle", self.tree)["status"], "matched")
-            self.assertEqual(diagnose_search(self.tree, "needle")["matching_files"], 1)
-
-    def test_parent_ignore_disables_shared_exclusion(self):
-        (self.tree / "src").mkdir()
-        (self.tree / "hit.txt").rename(self.tree / "src/hit.txt")
-        self.exclude.write_text("/src/hit.txt\n")
-        (self.workspace / ".ignore").write_text("# parent\n")
-        for path, glob in (("tree/src", None), ("tree/src", "*.txt"), ("tree/src/hit.txt", None)):
-            result = diagnose_search(self.workspace, "needle", path, glob)
-            self.assertEqual(result["matching_files"], 1)
-            self.assertEqual(explain("needle", self.workspace / path, glob)["files_searched"], 1)
-
-    def test_negated_dotfile_matches_at_both_depths(self):
-        self.exclude.write_text("!/src/.env.example\n")
-        (self.tree / "src").mkdir()
-        (self.tree / "src/.env.example").write_text("hidden")
-        for path in (".", "src"):
-            for result in (diagnose_search(self.tree, "hidden", path), explain("hidden", self.tree / path)):
-                self.assertEqual(result["status"], "matched")
-
-    def test_cli_global_rules_keep_ripgrep_precedence(self):
-        for shared, other, count in (("hit.txt", "!hit.txt", 1), ("!hit.txt", "hit.txt", 0)):
-            with self.subTest(shared=shared):
-                self.exclude.write_text(shared + "\n")
-                self.global_file.write_text(other + "\n")
-                self.assertEqual(explain("needle", self.tree)["files_searched"], count)
-                self.assertEqual(diagnose_search(self.tree, "needle")["matching_files"], 1 - count)
-
-    def test_parent_exception_beats_shared_exclude(self):
-        self.exclude.write_text("/hit.txt\n")
-        (self.workspace / ".ignore").write_text("!/tree/hit.txt\n")
-        self.assertEqual(diagnose_search(self.workspace, "needle", "tree")["matching_files"], 1)
-        self.assertEqual(explain("needle", self.tree)["status"], "matched")
-
-    def test_shared_excluded_tree_cannot_block_hit(self):
-        self.exclude.write_text("/vendor/\n")
-        vendor = self.tree / "vendor"
-        vendor.mkdir()
-        (vendor / ".ignore").write_text("[z-a]\n")
-        (vendor / "decoy.txt").write_text("needle")
-        for result in (diagnose_search(self.tree, "needle"), explain("needle", self.tree)):
-            self.assertEqual((result["status"], result["files_searched"]), ("matched", 1))
-
-    def test_parent_negation_survives(self):
-        self.exclude.write_text("other\n")
-        (self.workspace / ".ignore").write_text("!hit.txt\n")
-        (self.tree / ".gitignore").write_text("hit.txt\n")
-        self.assertEqual(explain("needle", self.tree)["status"], "matched")
-        self.assertEqual(diagnose_search(self.workspace, "needle", "tree")["matching_files"], 1)
-
-    def test_comments_add_no_walks(self):
-        def search():
-            with patch.object(_Ripgrep, "run", autospec=True, side_effect=_Ripgrep.run) as run:
-                reports = explain("needle", self.tree), diagnose_search(self.tree, "needle")
-                return reports, [call.args[1:] for call in run.call_args_list]
-
-        baseline = search()
-        self.assertEqual(baseline[0][0]["status"], "matched")
-        self.exclude.write_text("# comment\n\n# *.txt\n")
-        self.assertEqual(search(), baseline)
+from diditsearch.explain import _explain, _prune, _Ripgrep, explain
 
 
 class AgentTests(unittest.TestCase):
@@ -177,38 +22,6 @@ class AgentTests(unittest.TestCase):
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_bytes(data.encode())
         return file
-
-    def test_gitfile_excludes_without_git(self):
-        self.put("src/hit.py")
-        self.put("src/keep.py")
-        self.put(".gitignore", "!src/keep.py\n")
-        common = self.root.parent / "private-admin"
-        (common / "info").mkdir(parents=True)
-        (common / "info/exclude").write_text("/src/*.py\n")
-        (common / "HEAD").touch()
-        linked = common / "worktrees/topic"
-        linked.mkdir(parents=True)
-        (linked / "commondir").write_text("../..\n")
-        # Keep Windows launchers beside their installation while hiding Git.
-        rg = shutil.which("rg")
-        with (patch.dict(os.environ, PATH=""),
-              patch("diditsearch.agent._rg_path", return_value=rg),
-              patch("diditsearch.explain._rg_path", return_value=rg)):
-            for gitdir in (common, linked, "../private-admin"):
-                self.put(".git", f"gitdir: {gitdir}\n")
-                for path, glob, count in ((".", None, 1), ("src", "*.py", 1), ("src/hit.py", None, 0)):
-                    with self.subTest(gitdir=gitdir, path=path):
-                        result = diagnose_search(self.root, "needle", path, glob)
-                        self.assertEqual(result["matching_files"], count)
-                        self.assertTrue(result["coverage_complete"])
-                        self.assertNotIn("private-admin", json.dumps(result))
-                        self.assertNotIn("/src/*.py", json.dumps(result))
-                        if glob:
-                            with patch("diditsearch.explain._shared_exclude") as lookup:
-                                explain("needle", self.root / path, glob)
-                                lookup.assert_not_called()
-                        else:
-                            self.assertEqual(explain("needle", self.root / path)["files_searched"], count)
 
     def test_checkout_with_git_metadata_markers(self):
         (self.root / ".git").mkdir()
@@ -278,25 +91,13 @@ class AgentTests(unittest.TestCase):
                 self.assertEqual(diagnose_search(parent / "first", "needle")["matching_paths"], ["src/hit.py"])
                 self.assertEqual(diagnose_search(root, "needle")["matching_files"], 0 if layout == "checkout" else 2)
 
-                # An ancestor checkout can supply the same exclude file at a
-                # different depth, where only the negation would match.
-                self.put(admin / "info/exclude", "!hit.py\n/src/*.py\n")
-                listing = subprocess.run(
-                    ["rg", "--no-config", "--files", "--no-require-git", "--ignore-file", admin / "info/exclude",
-                     "--glob", "!**/.git", "--", "."],
-                    cwd=parent / "first", capture_output=True, timeout=15,
-                )
-                self.assertIn(listing.returncode, (0, 1))
-                self.assertEqual(explain("needle", parent / "first")["files_searched"], len(listing.stdout.splitlines()))
-                self.assertEqual(diagnose_search(parent / "first", "needle")["matching_files"], 0)
-
     def test_partial_git_layout_and_nested_checkout_are_source(self):
         self.put("fixture/HEAD", "sample")
         self.put("fixture/refs/sample.py")
         self.put("fixture/objects/sample.py")
         self.assertEqual(diagnose_search(self.root, "needle")["matching_files"], 2)
         self.put("fixture/config", "[core]\n\tbare = true\n")
-        self.put("fixture/project/.git/HEAD", "ref: refs/heads/main")
+        (self.root / "fixture/project/.git").mkdir(parents=True)
         self.put("fixture/project/hit.py")
         self.put("fixture/project/.git/modules/sub/decoy.py")
         self.assertEqual(diagnose_search(self.root, "needle")["matching_paths"], ["fixture/project/hit.py"])
@@ -448,6 +249,32 @@ class AgentTests(unittest.TestCase):
             self.put(f"{i:03}-{'x' * width}.go", data)
         return self.put("last.go", data)
 
+    def test_large_inventory_and_config_exclude_git_metadata(self):
+        self.large_files()
+        for i in range(9):
+            self.put(f"source/{i}.go", "")
+        self.put("archive/HEAD")
+        self.put("archive/config")
+        self.put("archive/objects/private.go")
+        self.put("archive/refs/.hidden.go")
+        run = _Ripgrep.run
+        configs = []
+
+        def observe(rg, cwd, *args, config=None):
+            if config:
+                configs.append(config.read_bytes())
+            return run(rg, cwd, *args, config=config)
+
+        with patch.object(_Ripgrep, "run", observe):
+            for glob in (None, "*.go"):
+                for result in (explain("needle", self.root, glob), diagnose_search(self.root, "needle", ".", glob)):
+                    self.assertEqual(result["files_searched"], 521)
+                    self.assertTrue(result["coverage_complete"])
+                    self.assertEqual(result["skipped_paths"], [])
+                    self.assertNotEqual(result["status"], "matched")
+        self.assertTrue(configs)
+        self.assertNotIn(b"archive", b"".join(configs))
+
     def test_large_stats_stop_after_first_matching_line(self):
         self.large_files("needle\n" * 20)
         self.put("asset", "\0\n" * 100_000)
@@ -598,7 +425,7 @@ class AgentTests(unittest.TestCase):
         scandir = os.scandir
 
         def unreadable(path):
-            if path == hidden:
+            if str(path) == str(hidden):
                 raise PermissionError
             return scandir(path)
 
