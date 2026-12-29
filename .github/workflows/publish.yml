@@ -1,25 +1,25 @@
-name: Publish v0.10.0 to PyPI
+name: Publish v0.10.1 to PyPI
 
 on:
   workflow_dispatch:
     inputs:
       reviewed_commit:
-        description: Reviewed v0.10.0 tag target — 2645dcfc3bf307ab58e6a5ba95e252201d71caa3
+        description: Reviewed v0.10.1 tag target — ad2dd01efd364ee9094f3835f1674ab16194ac75
         required: true
         type: string
       wheel_sha256:
-        description: Reviewed SHA256 of did_it_search-0.10.0-py3-none-any.whl — 3c7f3e013d8f684ef7c1e198e2beb252014d4c36532ddc8efee9acedb630683b
+        description: Reviewed SHA256 of did_it_search-0.10.1-py3-none-any.whl — 8a5a52d240caad547db777a008b804547f9ef4fe1073a261ec4f349767084684
         required: true
         type: string
       sdist_sha256:
-        description: Reviewed SHA256 of did_it_search-0.10.0.tar.gz — 5982905eb163029eb905dcbfc4db43a854b13cf2fed63740b3ff3e151d483d61
+        description: Reviewed SHA256 of did_it_search-0.10.1.tar.gz — 116c3571f5d5c8df614f02bafa5a0ee36675b33f753ec6c1a64e2e0a729406eb
         required: true
         type: string
 
 permissions: {}
 
 concurrency:
-  group: pypi-v0.10.0
+  group: pypi-v0.10.1
   cancel-in-progress: false
 
 jobs:
@@ -38,9 +38,9 @@ jobs:
           WHEEL_SHA256: ${{ inputs.wheel_sha256 }}
           SDIST_SHA256: ${{ inputs.sdist_sha256 }}
         run: |
-          tag=v0.10.0
-          wheel=did_it_search-0.10.0-py3-none-any.whl
-          sdist=did_it_search-0.10.0.tar.gz
+          tag=v0.10.1
+          wheel=did_it_search-0.10.1-py3-none-any.whl
+          sdist=did_it_search-0.10.1.tar.gz
 
           if [[ ! "$REVIEWED_COMMIT" =~ ^[[:xdigit:]]{40}$ ||
                 ! "$WHEEL_SHA256" =~ ^[[:xdigit:]]{64}$ ||
@@ -49,7 +49,7 @@ jobs:
             exit 1
           fi
           if [[ "$GITHUB_REF" != "refs/tags/$tag" || "$GITHUB_SHA" != "${REVIEWED_COMMIT,,}" ]]; then
-            echo 'Dispatch on v0.10.0 at the reviewed commit.' >&2
+            echo 'Dispatch on v0.10.1 at the reviewed commit.' >&2
             exit 1
           fi
 
@@ -74,10 +74,10 @@ jobs:
         id: stage
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: reviewed-v0.10.0-${{ github.run_attempt }}
+          name: reviewed-v0.10.1-${{ github.run_attempt }}
           path: |
-            dist/did_it_search-0.10.0-py3-none-any.whl
-            dist/did_it_search-0.10.0.tar.gz
+            dist/did_it_search-0.10.1-py3-none-any.whl
+            dist/did_it_search-0.10.1.tar.gz
           if-no-files-found: error
 
   publish:
@@ -128,7 +128,7 @@ jobs:
           from urllib.error import HTTPError, URLError
           from urllib.request import Request, urlopen
 
-          version = "0.10.0"
+          version = "0.10.1"
           expected = {
               f"did_it_search-{version}-py3-none-any.whl": os.environ["WHEEL_SHA256"].lower(),
               f"did_it_search-{version}.tar.gz": os.environ["SDIST_SHA256"].lower(),
@@ -219,18 +219,18 @@ jobs:
           mkdir sample && cd sample
           echo 'load_settings()' > app.py
           code=0
-          "$uvx" --from did-it-search==0.10.0 did-it-search explain load_settings . --glob '*.rs' --json > "$RUNNER_TEMP/miss.json" || code=$?
+          "$uvx" --from did-it-search==0.10.1 did-it-search explain load_settings . --glob '*.rs' --json > "$RUNNER_TEMP/miss.json" || code=$?
           test "$code" -eq 1
           jq -e '.status == "no_files" and .files_searched == 0' "$RUNNER_TEMP/miss.json"
-          "$uvx" --from did-it-search==0.10.0 did-it-search explain load_settings . --json | jq -e '.status == "matched"'
-          "$uvx" --from did-it-search==0.10.0 did-it-search demo
+          "$uvx" --from did-it-search==0.10.1 did-it-search explain load_settings . --json | jq -e '.status == "matched"'
+          "$uvx" --from did-it-search==0.10.1 did-it-search demo
           echo '{"pattern":"LOAD_SETTINGS"}' |
-            "$uvx" --from did-it-search==0.10.0 did-it-search-agent --root . --call diagnose_search |
+            "$uvx" --from did-it-search==0.10.1 did-it-search-agent --root . --call diagnose_search |
             jq -se 'length == 1 and (.[0] | .status == "no_match" and .matching_files == 0
               and ((.next_step.action == "retry_ignore_case" and .next_step.ignore_case == true)
                 or .next_step.action == "report_scoped_miss"))'
           echo '{"pattern":"LOAD_SETTINGS","ignore_case":true}' |
-            "$uvx" --from did-it-search==0.10.0 did-it-search-agent --root . --call diagnose_search |
+            "$uvx" --from did-it-search==0.10.1 did-it-search-agent --root . --call diagnose_search |
             jq -se 'length == 1 and (.[0] | .status == "matched" and .matching_files == 1
               and .matching_paths == ["app.py"] and .next_step.action == "report_match")'
           git init -q
@@ -238,17 +238,17 @@ jobs:
           printf 'generated/\n' > .gitignore
           printf 'legacy_export();\n' > generated/client.ts
           code=0
-          "$uvx" --from did-it-search==0.10.0 did-it-search explain legacy_export . --json > "$RUNNER_TEMP/partial.json" || code=$?
+          "$uvx" --from did-it-search==0.10.1 did-it-search explain legacy_export . --json > "$RUNNER_TEMP/partial.json" || code=$?
           test "$code" -eq 2
           jq -e '.status == "partial" and any(.skipped_paths[];
             .path == "generated/client.ts" and .rule.source == ".gitignore" and .rule.line == 1
             and .rule.pattern == "generated/")' "$RUNNER_TEMP/partial.json"
-          "$uvx" --from did-it-search==0.10.0 did-it-search-agent --describe |
+          "$uvx" --from did-it-search==0.10.1 did-it-search-agent --describe |
             jq -se 'length == 1 and (.[0].tools | length == 1) and
               (.[0].tools[0] | .name == "diagnose_search" and
                 .inputSchema.properties.ignore_case.default == false)'
           echo '{"pattern":"load_settings"}' |
-            "$uvx" --from did-it-search==0.10.0 did-it-search-agent --root . --call diagnose_search |
+            "$uvx" --from did-it-search==0.10.1 did-it-search-agent --root . --call diagnose_search |
             jq -se 'length == 1 and (.[0] | .status == "matched" and .matching_files == 1
               and .matching_paths == ["app.py"] and .next_step.action == "report_match")'
 
@@ -262,11 +262,11 @@ jobs:
           async def smoke():
               server = StdioServerParameters(
                   command=sys.argv[1],
-                  args=["--offline", "--from", "did-it-search[mcp]==0.10.0", "did-it-search-agent", "--root", ".", "--mcp"],
+                  args=["--offline", "--from", "did-it-search[mcp]==0.10.1", "did-it-search-agent", "--root", ".", "--mcp"],
               )
               async with stdio_client(server) as streams, ClientSession(*streams) as client:
                   info = await client.initialize()
-                  assert info.serverInfo.version == "0.10.0"
+                  assert info.serverInfo.version == "0.10.1"
                   result = await client.call_tool("diagnose_search", {"pattern": "load_settings"})
                   assert not result.isError, result.content
                   assert result.structuredContent["status"] == "matched"

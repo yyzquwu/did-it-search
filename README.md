@@ -6,7 +6,7 @@ Keep plain ripgrep as your default.
 
 ## Install and try it
 
-Put [ripgrep](https://github.com/BurntSushi/ripgrep#installation) 12.0.1 or later on PATH. With Git and `uvx`, run the demo from any directory. For a persistent install, use Python 3.11+ and `python -m pip install did-it-search==0.10.0`.
+Put [ripgrep](https://github.com/BurntSushi/ripgrep#installation) 12.0.1 or later on PATH. With Git and `uvx`, run the demo from any directory. For a persistent install, use Python 3.11+ and `python -m pip install did-it-search==0.10.1`.
 
 ```sh
 uvx did-it-search demo
@@ -16,7 +16,7 @@ The demo shows why Git ignores `generated/client.ts`, then finds the only call t
 
 ![Terminal recording of a skipped caller, its Git ignore rule, and the matching line](https://raw.githubusercontent.com/yyzquwu/did-it-search/v0.5.0/docs/ignored-caller.gif)
 
-*Recorded with 0.5.0. The 0.10.0 demo prints only the matching filename in the final step.*
+*Recorded with 0.5.0. The 0.10.1 demo prints only the matching filename in the final step.*
 
 ## Explain a search in your repository
 
@@ -46,9 +46,9 @@ For scripts, use `--call`. Try `diagnose_search` in an empty directory with ripg
 
 ```sh
 echo 'load_settings()' > app.py
-uvx --from did-it-search==0.10.0 did-it-search-agent --describe
-echo '{"pattern":"load_settings","glob":"*.rs"}' | uvx --from did-it-search==0.10.0 did-it-search-agent --root . --call diagnose_search
-echo '{"pattern":"load_settings"}' | uvx --from did-it-search==0.10.0 did-it-search-agent --root . --call diagnose_search
+uvx --from did-it-search==0.10.1 did-it-search-agent --describe
+echo '{"pattern":"load_settings","glob":"*.rs"}' | uvx --from did-it-search==0.10.1 did-it-search-agent --root . --call diagnose_search
+echo '{"pattern":"load_settings"}' | uvx --from did-it-search==0.10.1 did-it-search-agent --root . --call diagnose_search
 ```
 
 The Rust glob returns `no_files` and `review_glob`. Dropping it returns `matched`, `matching_files: 1` and `matching_paths: ["app.py"]`.
@@ -56,7 +56,7 @@ The Rust glob returns `no_files` and `review_glob`. Dropping it returns `matched
 For [MCP](https://modelcontextprotocol.io/specification/2025-11-25/server/tools), set the workspace root and install the extra as shown. Closing stdin before replies arrive can lose them.
 
 ```json
-{"mcpServers":{"search":{"command":"uvx","args":["--from","did-it-search[mcp]==0.10.0","did-it-search-agent","--root","/absolute/path/to/repo","--mcp"]}}}
+{"mcpServers":{"search":{"command":"uvx","args":["--from","did-it-search[mcp]==0.10.1","did-it-search-agent","--root","/absolute/path/to/repo","--mcp"]}}}
 ```
 
 Only `pattern` is required. Matching is case-sensitive. `ignore_case` affects text only. `path` defaults to the workspace root. Globs start at the requested directory or, for named files, the workspace root. Timeout defaults to 5 seconds (maximum 30).
@@ -88,9 +88,9 @@ Ask before actions marked `requires_approval`.
 | `check_ripgrep` | Check PATH and ripgrep version. |
 | `check_search` | Check inputs and permissions. |
 
-After a miss, optional checks share 250 ms (500 ms on Windows). Agents can reread searched files for capitalization, check other visible text under the same directory without a filename glob, then recheck the original files for variants. Finally they can search elsewhere in the workspace unless the glob contains a path separator. The CLI can flag a possible variant. Literal counts stay intact. Patterns like `begin.*end` are literal.
+After a miss, optional checks share 250 ms (500 ms on Windows). Agents can reread files for capitalization, check other visible text under the same directory without a filename glob, then recheck the original files for variants. The CLI can flag a possible variant. Literal counts stay intact. Patterns like `begin.*end` are literal.
 
-**Not in 0.10.0 yet.** The search elsewhere skips dotfiles, dot folders and [Git data](#search-limits), even with the glob `*` or `.env`. In the requested folder such a glob can still select dotfiles. The search elsewhere finds whole names only, so `db` does not lead to `feedback`, and `review_path` includes `ignore_case: true` if you used it.
+Unless the glob contains a path separator, agents can then search visible files elsewhere in the workspace for whole names (`db` skips `feedback`). This check skips dotfiles and dot folders. It never suggests [Git data](#search-limits), but can read some of it. Globs like `*` or `.env` can still select dotfiles in the requested folder. `review_path` preserves `ignore_case: true` when used.
 
 The optional `summary` can flag unfinished glob checks or timed-out path checks. A missing hint rules nothing out.
 
@@ -157,7 +157,7 @@ For `migrations/main/*.js` under `repo`, Pi must find `repo/migrations/main/a.js
 With Git, ripgrep, `uvx` and Node.js 22.19+ (tested with Node 24), run the pinned replay of [the merged fix](https://github.com/earendil-works/pi/pull/11895).
 
 ```sh
-uvx --from git+https://github.com/yyzquwu/did-it-search.git@v0.10.0 did-it-search replay pi
+uvx --from git+https://github.com/yyzquwu/did-it-search.git@v0.10.1 did-it-search replay pi
 ```
 
 The replay downloads and runs upstream code from GitHub and npm, checking commit IDs and package hashes. Exit `0` reproduces the fix, `1` indicates different behavior and `2` means the replay couldn't run. See the [recorded replay](https://github.com/yyzquwu/did-it-search/blob/v0.6.0/study/pi-11895.json).
@@ -175,7 +175,7 @@ The [example PR](https://github.com/yyzquwu/did-it-search/pull/1) shows a regres
 **First PR — review the baseline.** Use Python 3.11+, Git, ripgrep and Node.js 22.19+ in your Pi project. Check the installed version, fixture fingerprint and accepted results before merging the baseline.
 
 ```sh
-python -m pip install "git+https://github.com/yyzquwu/did-it-search.git@v0.10.0"
+python -m pip install "git+https://github.com/yyzquwu/did-it-search.git@v0.10.1"
 did-it-search baseline --tool pi
 did-it-search compare --tool pi
 ```
@@ -190,7 +190,7 @@ Review and merge `.did-it-search.json` into the target branch. The Action reads 
     fetch-depth: 0
     persist-credentials: false
 - run: npm ci
-- uses: yyzquwu/did-it-search@v0.10.0
+- uses: yyzquwu/did-it-search@v0.10.1
 ```
 
 For a package in `web/`, set `project-dir: web` and `baseline: web/.did-it-search.json` on the Action. Events other than `pull_request`, including `merge_group`, use the checked-out baseline.
