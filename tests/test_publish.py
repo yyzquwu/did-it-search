@@ -25,6 +25,11 @@ def stale(spec):
     return subprocess.CompletedProcess([], 1, "", f"Because there is no version of\n  {spec} and you require {spec}")
 
 
+def missing(spec):
+    return subprocess.CompletedProcess([], 1, "", "Because did-it-search was not found in the package registry and"
+                                                  f" you\n  require {spec}, we can conclude")
+
+
 def metadata(path, *files):
     key, hashes = ("urls", "digests") if path == RELEASE else ("files", "hashes")
     return json.dumps({key: [{"filename": name, hashes: {"sha256": digest}}
@@ -116,9 +121,9 @@ class PublishTests(unittest.TestCase):
     def test_uvx_visibility(self):
         release = metadata(RELEASE, *FILES)
         index = metadata(INDEX, *FILES)
-        replies = iter([stale(BASE), READY, stale(EXTRA), READY])
+        replies = iter([missing(BASE), stale(BASE), READY, stale(EXTRA), READY])
         self.assertEqual(self.check_step([None, release], [index], probes=replies),
-                         ([BASE, BASE, EXTRA, EXTRA], 15))
+                         ([BASE, BASE, BASE, EXTRA, EXTRA], 20))
         replies = iter([READY] + [stale(EXTRA)] * 58)
         self.assertEqual(self.check_step([None, release], [index], "Timed out waiting for uvx", probes=replies),
                          ([BASE] + [EXTRA] * 58, 295))
@@ -128,6 +133,7 @@ class PublishTests(unittest.TestCase):
     def test_uvx_defects_fail_immediately(self):
         for failure, message in [
             (stale("dependency==1"), "dependency==1"),
+            (subprocess.CompletedProcess([], 1, "", "mcp was not found in the package registry"), "mcp was not found"),
             (subprocess.CompletedProcess([], 1, "", "ImportError"), "ImportError"),
             (subprocess.CompletedProcess([], 0, "did-it-search 0.9.0", ""), "Unexpected version"),
         ]:

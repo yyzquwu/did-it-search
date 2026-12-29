@@ -109,7 +109,7 @@ jobs:
         shell: bash
         run: |
           python3 -m venv "$RUNNER_TEMP/smoke"
-          "$RUNNER_TEMP/smoke/bin/pip" install uv==0.13.9
+          "$RUNNER_TEMP/smoke/bin/pip" install uv==0.13.9 'mcp>=1.26,<2'
 
       - name: Verify both distributions on PyPI
         timeout-minutes: 5
@@ -201,7 +201,9 @@ jobs:
                           raise SystemExit(f"Unexpected version for {spec}: {result.stdout!r}")
                       break
                   error = " ".join(result.stderr.split())
-                  if not re.search(r"there is no version of " + re.escape(spec) + r"(?=\s|$)", error):
+                  # A server that is behind may not list the version, or not even the project.
+                  if not re.search(r"(there is no version of|did-it-search was not found in the package registry"
+                                   r" and you require) " + re.escape(spec) + r"(?=\s|$)", error):
                       raise SystemExit(f"uvx failed for {spec}: {result.stderr}")
                   print(f"Waiting for uvx to resolve {spec}")
                   sleep(min(5, max(0, deadline - monotonic())))
@@ -250,7 +252,6 @@ jobs:
             jq -se 'length == 1 and (.[0] | .status == "matched" and .matching_files == 1
               and .matching_paths == ["app.py"] and .next_step.action == "report_match")'
 
-          "$RUNNER_TEMP/smoke/bin/pip" install 'mcp>=1.26,<2'
           "$RUNNER_TEMP/smoke/bin/python" - "$uvx" <<'PY'
           import asyncio
           import sys
