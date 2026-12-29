@@ -169,20 +169,22 @@ def diagnose_search(root, pattern, path=".", glob=None, *, timeout=5.0, ignore_c
             if len(name) <= 1024 and "\\" not in name and _relative(name):
                 result["next_step"] = {"action": "review_variant", "path": name, "line": line}
                 summary += " " + _VARIANT_NOTE
-        elif matches.probe_path:
+        if matches.probe_path and result["next_step"]["action"] != "review_variant":
             try:
-                folder = matches.probe_path()
+                found = matches.probe_path()
             except _TimeLimit:
                 summary += " Check outside this path incomplete."
             except (_Incomplete, OSError, ValueError):
                 pass
             else:
-                if folder is not None:
-                    name = folder.as_posix()
-                    if len(name) > 1024 or "\\" in name or not _relative(name):
-                        name = "."
-                    summary += " Match found outside this path."
-                    result["next_step"] = dict(action="review_path", path=name, glob=glob, requires_approval=True)
+                # Name the closest folder that is safe to return, or a file at the root.
+                # Never the whole workspace: its listing can exceed the limits.
+                for place in () if found is None else (*found.parents[:-1], found):
+                    name = place.as_posix()
+                    if len(name) <= 1024 and "\\" not in name and _relative(name):
+                        summary += " Match found outside this path."
+                        result["next_step"] = dict(action="review_path", path=name, glob=glob, requires_approval=True)
+                        break
     if summary:
         result["summary"] = summary
     if len(skipped) < len(report["skipped_paths"]):

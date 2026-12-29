@@ -480,6 +480,34 @@ class AgentTests(unittest.TestCase):
         self.assertNotEqual(probes[0].returncode, 0)
 
     @patch("diditsearch.explain._PROBE_SECONDS", 3)
+    def test_outside_path_names_a_safe_place(self):
+        self.put("docs/read", "other_text")
+        for name, place in (("top.py", "top.py"), ("pkg/bad/x.py", "pkg"), ("bad/x.py", None)):
+            with self.subTest(name=name), patch("diditsearch.agent._relative", lambda path: "bad" not in path):
+                file = self.put(name)
+                self.addCleanup(file.unlink, missing_ok=True)
+                miss = self.check("no_match", 1, "review_path" if place else "report_scoped_miss", "docs")
+                file.unlink()
+                self.assertEqual("Match found outside this path." in miss["summary"], bool(place))
+                self.assertEqual(miss["next_step"].get("path"), place)
+
+    @patch("diditsearch.explain._PROBE_SECONDS", 3)
+    def test_file_at_the_root_matches_when_followed(self):
+        self.put("docs/read.py", "other")
+        self.put("top.py")
+        step = self.check("no_match", 1, "review_path", "docs", "*.py")["next_step"]
+        self.assertEqual(step["path"], "top.py")
+        self.check("matched", 1, "report_match", step["path"], step["glob"])
+
+    def test_withheld_variant_does_not_hide_outside_match(self):
+        self.put("docs/bad", "search_parallel")
+        self.put("src/main", "searchParallel")
+        with (patch("diditsearch.agent._relative", lambda path: "bad" not in path),
+              patch("diditsearch.explain._PROBE_SECONDS", 3)):
+            step = self.check("no_match", 1, "review_path", "docs", pattern="searchParallel")["next_step"]
+        self.assertEqual(step["path"], "src")
+
+    @patch("diditsearch.explain._PROBE_SECONDS", 3)
     def test_outside_path_candidate_limit(self):
         self.put("docs/read", "other")
         self.put("archive/HEAD", "ref: refs/heads/main")

@@ -49,7 +49,7 @@ _TOOLS = {
                                       "For review_glob, ask before dropping the glob. "
                                       "For review_variant, inspect path at line (one-based) for a possible variant. "
                                       "For review_path, ask before retrying the same literal and glob in the "
-                                      "suggested folder or workspace. A missing hint tells you nothing about other files."}},
+                                      "suggested folder or file. A missing hint tells you nothing about other files."}},
     ),
 }
 

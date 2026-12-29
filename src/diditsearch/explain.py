@@ -22,7 +22,8 @@ from typing import Literal, TypedDict
 _cancel_search = ContextVar[Event | None]("cancel_search", default=None)
 _OUTPUT_LIMIT = 4 * 1024 * 1024
 _PROCESS_LIMIT = 64
-_PROBE_SECONDS = 0.25
+# Starting a process takes several times longer on Windows.
+_PROBE_SECONDS = 0.5 if os.name == "nt" else 0.25
 _CANDIDATE_LIMIT = 8
 _ARG_LIMIT = 24_000
 _GLOB_LIMIT = 1024 * 1024
@@ -907,10 +908,10 @@ def _hit_outside_path(rg, workspace, target, glob, literal, limit):
     if positive:
         flags = ("--type-add", "probe:" + glob, "--type", "probe")
     exclude = "!/" + "/".join(map(_literal_glob, target.relative_to(workspace).parts))
-    folder = None
+    found = None
 
     def verify(raw):
-        nonlocal folder
+        nonlocal found
         # rg flushes newline records immediately but buffers NULs. A filename
         # can contain newlines, so verify even the literal on the exact path.
         rel = Path(os.fsdecode(raw))
@@ -933,13 +934,13 @@ def _hit_outside_path(rg, workspace, target, glob, literal, limit):
             return False
         if not _first_hit(rg, workspace, {path}, literal, limit):
             return False
-        folder = rel.parent
+        found = rel
         return True
 
     cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
     rg.run(workspace, "--no-require-git", f"--threads={min(4, cpus or 1)}", "--line-buffered", "--files-with-matches",
            "--no-mmap", *literal, *flags, "--glob", exclude, *_METADATA, "--", ".", candidate=verify)
-    return folder
+    return found
 
 
 def _inventory(rg, target, suffix, known, *, hidden=False):
