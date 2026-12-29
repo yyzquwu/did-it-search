@@ -183,7 +183,7 @@ sys.exit(agent_cli.main())
         script = """
 import sys, time
 from diditsearch import agent_cli
-from diditsearch.explain import _Ripgrep
+from diditsearch.explain import _Limit, _Ripgrep
 
 original = agent_cli._call
 def observe(name, args, root):
@@ -197,6 +197,9 @@ def observe(name, args, root):
                 rg.command = (sys.executable, '-c', code)
                 try:
                     rg.run(root)
+                except _Limit:
+                    if not rg.stop.is_set():
+                        raise
                 finally:
                     # Keep cleanup pending through a duplicate cancel and a ping.
                     (root / 'stopping').touch()

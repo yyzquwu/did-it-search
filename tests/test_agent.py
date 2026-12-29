@@ -335,6 +335,24 @@ class AgentTests(unittest.TestCase):
         self.put("src/main.cpp", "Needle")
         self.check("no_match", 1, "retry_ignore_case", "src", "*.cpp")
 
+    def test_small_extension_miss_reuses_listing(self):
+        self.put("src/main.cpp", "other")
+        self.put("src/main.c")
+        self.put("src/data", "needle\0")
+        with patch.object(_Ripgrep, "run", autospec=True, side_effect=_Ripgrep.run) as run:
+            self.check("no_match", 1, "review_glob", "src", "*.cpp")
+        self.assertLessEqual(run.call_count, 8)
+        self.put("src/main.c", "other")
+        self.check("no_match", 1, "report_scoped_miss", "src", "*.cpp")
+
+    def test_glob_probe_rechecks_hidden_paths_and_reinclusions(self):
+        self.put("main.cpp", "other")
+        self.put(".cache/data.c")
+        self.put(".hidden.c")
+        self.check("no_match", 1, "report_scoped_miss", glob="*.cpp")
+        self.put(".ignore", "!.hidden.c\n")
+        self.check("no_match", 1, "review_glob", glob="*.cpp")
+
     def test_case_and_glob_checks_share_one_deadline(self):
         self.put("main.c")
         self.put("main.cpp", "other")
