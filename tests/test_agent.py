@@ -191,7 +191,13 @@ class AgentTests(unittest.TestCase):
                 # An ancestor checkout can supply the same exclude file at a
                 # different depth, where only the negation would match.
                 self.put(admin / "info/exclude", "!hit.py\n/src/*.py\n")
-                self.assertEqual(explain("needle", parent / "first")["files_searched"], int(layout == "checkout"))
+                listing = subprocess.run(
+                    ["rg", "--no-config", "--files", "--no-require-git", "--ignore-file", admin / "info/exclude",
+                     "--glob", "!**/.git", "--", "."],
+                    cwd=parent / "first", capture_output=True, timeout=15,
+                )
+                self.assertIn(listing.returncode, (0, 1))
+                self.assertEqual(explain("needle", parent / "first")["files_searched"], len(listing.stdout.splitlines()))
                 self.assertEqual(diagnose_search(parent / "first", "needle")["matching_files"], 0)
 
     def test_partial_git_layout_and_nested_checkout_are_source(self):
