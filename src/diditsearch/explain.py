@@ -5,7 +5,9 @@ import os
 import re
 import stat
 import subprocess
+import sys
 import time
+from contextlib import ExitStack
 from heapq import nsmallest
 from itertools import chain, groupby, islice
 from pathlib import Path
@@ -23,9 +25,11 @@ _IGNORE_MARKERS = (".rgignore", ".ignore", ".gitignore", ".git")
 _CONTROL_NAMES = set(map(Path, _IGNORE_MARKERS))
 _IS_RESERVED = getattr(os.path, "isreserved", lambda name: Path(name).is_reserved())
 _LIST = ("--files", "--null")
-_SCAN = ("--no-mmap", "--null")
+_SCAN = ("--no-mmap", "--null", "--max-depth", "0")
 _EXAMPLE_LIMIT = 3
 _NESTED_LIMIT = 256
+# Amortize temporary config files and a local inventory over many paths.
+_LARGE_TREE = 512
 
 SkipKind = Literal["ignored", "hidden", "binary", "excluded"]
 
@@ -73,6 +77,16 @@ class _Limit(_Incomplete):
     """Fixed, path-free budget messages safe for the agent reply."""
 
 
+class _ConfigUnavailable(Exception):
+    pass
+
+
+class _OutputLimit(_Limit):
+    def __init__(self, out, budget):
+        super().__init__("Search exceeded its ripgrep output limit.")
+        self.records = out[:out.rfind(b"\0", 0, budget) + 1]
+
+
 class _FilterLimit(_Limit):
     pass
 
@@ -112,6 +126,8 @@ class _Ripgrep:
         self.deadline = deadline
         self.left = _OUTPUT_LIMIT
         self.runs = _PROCESS_LIMIT
+        self.scan_incomplete = False
+        self.config_failed = False
         if not executable:
             raise ValueError("ripgrep (rg) must be available on PATH.")
         self.command = (os.path.abspath(executable), "--no-config", "--no-follow", "--threads=1")
@@ -155,6 +171,7 @@ class _Ripgrep:
             command = tuple(arg for arg in command if arg != "--no-config")
             env = dict(os.environ, RIPGREP_CONFIG_PATH=str(config))
         self.runs -= 1
+        budget = self.left
         out, err = bytearray(), bytearray()
         with subprocess.Popen((*command, *args), cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
@@ -202,7 +219,7 @@ class _Ripgrep:
                     proc.kill()
             self.left -= len(out) + len(err)
             if self.left < 0 or len(err) > 8192:
-                raise _Limit("Search exceeded its ripgrep output limit.")
+                raise _OutputLimit(out, budget)
             return proc.returncode, out, err
 
 
@@ -274,7 +291,7 @@ def _files(rg, cwd, *args, paths=(".",)):
         ):
             raise _IgnoreParseError(message)
         raise _Incomplete(message)
-    return {cwd / name for name in _names(out)}
+    return {cwd / name for name in os.fsdecode(bytes(out)).split("\0") if name}
 
 
 def _selected(rg, target, directory, glob, workspace=None):
@@ -397,6 +414,8 @@ def _workspace_paths(rg, root, outer, target, hidden, glob=None, candidates=None
             _record_incomplete(matches, exc)
             # Still search verified files. A miss cannot be conclusive.
             incomplete = True
+    if root == target and outer is None:
+        return eligible, incomplete
     return {p for p in eligible if p.is_relative_to(target)}, incomplete
 
 
@@ -410,11 +429,25 @@ def _parents(target, files):
     return parents
 
 
+def _suffix(glob):
+    return glob[1:] if glob and re.fullmatch(r"\*\.[a-zA-Z0-9_]+", glob) else None
+
+
 def _positive_files(rg, target, eligible, glob):
+    # A literal extension needs no second listing of each visible parent.
+    suffix = _suffix(glob)
+    if suffix:
+        eligible = {p for p in eligible if p.name.endswith(suffix)}
+        if os.name != "nt":
+            depth = len(target.parts)
+            pending = {p for p in eligible if any(part.startswith(".") for part in p.parts[depth:-1])}
+            return eligible - pending, pending
     # Naming a directory explicitly bypasses hidden filtering. Defer those
     # candidates to the workspace walk, which can verify parent negations.
     hidden = {p for p in _parents(target, eligible) - {target} if _hidden(p)}
     pending = {p for p in eligible if not hidden.isdisjoint(p.parents)} if hidden else set()
+    if suffix:
+        return eligible - pending, pending
     parents = {p.parent for p in eligible - pending}
     # List direct children of approved parents in batches. No ignored sibling
     # tree can fill the output buffer before content search.
@@ -481,12 +514,17 @@ def _outer_group(rg, outer, parent, candidates, flags):
     return _files(rg, outer, *flags, *opts)
 
 
-def _batches(files, base, limit):
+def _batches(files, base, limit, *, config=False):
     batch, used = [], 0
-    for path in sorted(files):
+    ordered = sorted(files, key=str) if config else sorted(files)
+    for path in ordered:
         # Prefix even a path named '-' so ripgrep always opens a file instead of stdin.
-        name = "." + os.sep + os.fspath(path.relative_to(base))
-        size = _arg_size((name,)) + 1
+        if config:
+            name = os.sep.join((".", *path.parts[len(base.parts):]))
+            size = len(name.encode("utf-8")) + 1
+        else:
+            name = "." + os.sep + os.fspath(path.relative_to(base))
+            size = _arg_size((name,)) + 1
         if size > limit:
             raise _Limit("A search path exceeded the command-line size limit.")
         if used + size > limit:
@@ -496,6 +534,97 @@ def _batches(files, base, limit):
         used += size
     if batch:
         yield batch
+
+
+def _scan_files(rg, base, flags, paths, use_config):
+    """Return name records, clean exit and batch coverage for a filename-only scan."""
+    if use_config:
+        # Missing statistics signal an ignored config. Only prefixed
+        # relative names follow the marker, one argument per line.
+        with ExitStack() as stack:
+            try:
+                tmp = stack.enter_context(TemporaryDirectory())
+                config = Path(tmp) / "paths"
+                config.write_text("--stats\n" + "\n".join(paths), encoding="utf-8", newline="\n")
+            except OSError as exc:
+                raise _ConfigUnavailable from exc
+            code, out, err = rg.run(base, *_SCAN, "--max-count", "1", *flags, "--", config=config)
+    else:
+        # Keep checking counts when a config batch is retried via argv.
+        stats_flags = ("--stats", "--max-count", "1") if rg.config_failed else ()
+        code, out, err = rg.run(base, *_SCAN, *stats_flags, *flags, "--", *paths)
+
+    # Explicit directories are skipped at depth zero. The stats suffix
+    # follows the last NUL, so even a filename containing newlines is safe.
+    names, _, stats = out.rpartition(b"\0")
+    count = re.search(rb"(?m)^(\d+) files searched\r?$", stats)
+    clean = code in (0, 1) and not err
+    full = int(count[1]) == len(paths) if count else not (use_config or rg.config_failed)
+    rg.scan_incomplete |= not clean or not full
+    if use_config and not count:
+        raise _ConfigUnavailable
+    return names, clean, full
+
+
+def _classify(rg, base, batch, use_config):
+    # Print only binary names in large batches. On read errors require
+    # positive evidence of text before accepting any matches.
+    clean = True
+    if use_config:
+        flags = ("--text", "--files-with-matches", "-e", r"\x00")
+        out, clean, full = _scan_files(rg, base, flags, batch, use_config)
+        if clean and full:
+            excluded = _names(out)
+            binary_names = {"." + os.sep + str(p) for p in excluded}
+            paths = [name for name in batch if name not in binary_names]
+            if len(batch) - len(paths) != len(excluded):
+                raise _Incomplete("Unexpected binary file names.")
+            return paths, excluded, True
+
+    flags = ("--text", "--files-without-match", "-e", r"\x00")
+    out, verified, full = _scan_files(rg, base, flags, batch, use_config)
+    text = _names(out)
+    paths = [name for name in batch if Path(name) in text]
+    excluded = set(map(Path, batch)) - text if full else set()
+    # Ordinary argv scans have no count. Depth zero silently skips directories.
+    if not use_config and any(not (base / p).is_file() for p in excluded):
+        rg.scan_incomplete = True
+        excluded.clear()
+    return paths, excluded, clean and verified
+
+
+def _inventory(rg, target, suffix, known, *, hidden=False):
+    # Count only additional names. Hidden exclusions have their own allowance
+    # and are collected after the visible verdict and examples are known.
+    files = set()
+    known_names = set(map(str, known))
+    prefix = len(os.fsencode(target))
+    left = _OUTPUT_LIMIT
+    stack = [target]
+    while stack:
+        parent = stack.pop()
+        with os.scandir(parent) as entries:
+            for entry in entries:
+                rg.remaining()
+                if os.path.normcase(entry.name) == ".git" or entry.is_symlink():
+                    continue
+                attrs = entry.stat(follow_symlinks=False).st_file_attributes if os.name == "nt" else 0
+                if attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    continue
+                included = suffix and entry.name.endswith(suffix)
+                dot = entry.name.startswith(".") or attrs & stat.FILE_ATTRIBUTE_HIDDEN
+                if dot and not (hidden or included):
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append(parent / entry.name)
+                elif (not suffix or included) and entry.is_file(follow_symlinks=False):
+                    if entry.path in known_names:
+                        continue
+                    left -= len(os.fsencode(entry.path)) - prefix + 2
+                    if left < 0:
+                        raise _Limit("Search exceeded its inventory limit.")
+                    files.add(parent / entry.name)
+    return files
 
 
 def _skip(base, path, kind, *, is_dir=False) -> SkippedPath:
@@ -697,39 +826,58 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         filter_reason = None
         used_fallback = False
 
-        def record_binary(batch, text):
+        def record_binary(excluded):
             nonlocal binary, binaries, examples
-            binary += len(batch) - len(text)
-            names = (base / name for name in map(Path, batch)
-                     if name not in text and Path(name.name) not in _CONTROL_NAMES)
+            binary += len(excluded)
+            names = (base / name for name in excluded if Path(name.name) not in _CONTROL_NAMES)
             binaries = nsmallest(_EXAMPLE_LIMIT, chain(binaries, names), key=Path.as_posix)
             examples = [_skip(base, name, "binary") for name in binaries]
 
-        def scan(batch, *, grouped=False):
-            nonlocal incomplete, matched, searched
-            code, out, err = rg.run(base, *_SCAN, "--text", "--files-without-match", "-e", r"\x00", "--", *batch)
-            text = _names(out)
-            clean = code in (0, 1) and not err
-            if not clean:
+        large = directory and len(eligible) >= _LARGE_TREE and root == target and outer is None
+        suffix = _suffix(glob)
+        compact = large and (glob is None or suffix is not None)
+        # Fall back to argv for names that config would split, trim or fail to decode.
+        use_config = large and sys.getfilesystemencoding() == "utf-8" and all(
+            str(p).isprintable() and not p.name[-1].isspace() for p in chain(eligible, pending)
+        )
+
+        def confirm(paths, out):
+            nonlocal matched
+            # Require exact argv names, including the relative path prefix.
+            hits = set(os.fsdecode(bytes(out)).split("\0"))
+            hits.discard("")
+            confirmed = hits.intersection(paths)
+            if confirmed:
+                matched = True
+                if matches is not None:
+                    matches.add(base, confirmed)
+            return confirmed == hits
+
+        def scan(batch, *, grouped=False, config=False):
+            nonlocal incomplete, searched
+            paths, excluded, classified = _classify(rg, base, batch, config)
+            if not classified:
                 if grouped:
                     raise _Incomplete("Incomplete binary check.")
                 incomplete = True
-            elif not grouped:
-                record_binary(batch, text)
-            paths = [name for name in batch if Path(name) in text]
+            elif not grouped and not config:
+                record_binary(excluded)
+            clean = classified
             if paths:
-                code, out, err = rg.run(base, *_SCAN, "--files-with-matches", *literal, "--", *paths)
-                hits = _names(out)
-                clean &= code in (0, 1) and not err
+                flags = ("--files-with-matches", *literal)
+                try:
+                    out, ok, full = _scan_files(rg, base, flags, paths, config)
+                except _OutputLimit as exc:
+                    confirm(paths, exc.records)
+                    raise
+                clean &= ok and full
                 if grouped and not clean:
                     raise _Incomplete("Incomplete literal search.")
-                matched |= bool(hits)
-                if matches is not None and hits:
-                    matches.add(base, hits)
+                clean &= confirm(paths, out)
                 searched += len(paths)
                 incomplete |= not clean
-            if grouped:
-                record_binary(batch, text)
+            if grouped or (config and classified):
+                record_binary(excluded)
             return clean
 
         def fallback(files, flags, reason):
@@ -786,7 +934,7 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                     used_fallback = True
                     fallback(files, flags, exc)
                     return
-            yield from _batches(files, base, limit)
+            yield from _batches(files, base, _GLOB_LIMIT if use_config else limit, config=use_config)
 
         def batches():
             nonlocal incomplete
@@ -803,14 +951,27 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                 eligible.update(recovered)
 
         for batch in batches():
-            scan(batch)
+            if not rg.config_failed:
+                try:
+                    scan(batch, config=use_config)
+                    continue
+                except _ConfigUnavailable:
+                    rg.config_failed = True
+            # Remaining config batches can also exceed the argv cap.
+            for small in _batches((base / name for name in batch), base, limit):
+                scan(small)
         if incomplete:
             raise _Incomplete("Ripgrep could not read or search all eligible files.")
         if filter_reason:
             raise filter_reason
         count = searched
+        if rg.scan_incomplete:
+            raise _Incomplete("Incomplete file scan.")
         # Count excluded names after searching so a large ignored tree cannot hide a verified hit.
-        selected = scope | _selected(rg, target, directory, glob) if directory else scope
+        if compact:
+            selected = scope | _inventory(rg, target, suffix, scope)
+        else:
+            selected = scope | _selected(rg, target, directory, glob) if directory else scope
         skipped = dict.fromkeys(selected - eligible, "ignored")
         ignored = len(skipped)
         # The search verdict is known. Extra evidence can use only the remaining budget.
@@ -818,7 +979,11 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         try:
             examples = _sample(base, selected, skipped, binaries, rg.remaining)
             if directory:
-                all_selected = _files(rg, target, "--no-ignore", "--hidden", *glob_args) | selected
+                if compact:
+                    inventory = _inventory(rg, target, suffix, selected, hidden=True)
+                else:
+                    inventory = _files(rg, target, "--no-ignore", "--hidden", *glob_args)
+                all_selected = inventory | selected
                 hidden_paths = {p for p in all_selected - selected if Path(p.name) not in _CONTROL_NAMES}
                 if hidden_paths:
                     # A local rule can unhide a name below a workspace exclusion.
