@@ -730,6 +730,16 @@ class AgentTests(unittest.TestCase):
             self.check("matched", None, "report_match", "pkg/src", complete=False)
             self.check("partial", None, "narrow_scope", "pkg/src", pattern="absent", complete=False)
 
+    @unittest.skipUnless(os.name == "posix", "POSIX file permissions")
+    def test_unreadable_gitignore(self):
+        rules = self.put("src/.gitignore", "*.py\n")
+        self.put("src/main.py")
+        rules.chmod(0)
+        if os.access(rules, os.R_OK):
+            self.skipTest("User can still read mode 000 files")
+        self.check("partial", None, "review_ignore_rules", pattern="absent", complete=False)
+        self.check("partial", None, "review_ignore_rules", "src/main.py", complete=False)
+
     def test_narrower_path_avoids_malformed_rule_outside_glob(self):
         self.put("good/main.py")
         self.put("other/.ignore", "build/{\n")

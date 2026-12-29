@@ -932,8 +932,27 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                         group_hits.update(confirmed)
             return confirmed == hits
 
+        checked_dirs = set()
+
+        def check_rules(directory):
+            # rg can silently list files as eligible when it cannot open a rule file.
+            from .evidence_rules import _regular, _stat
+
+            while directory not in checked_dirs:
+                rg.remaining()
+                for name in (".gitignore", ".ignore", ".rgignore"):
+                    rule = directory / name
+                    if _regular(_stat(rule), stat.S_ISREG) and not os.access(rule, os.R_OK):
+                        raise _IgnoreParseError(f"Cannot read {name} rules.")
+                checked_dirs.add(directory)
+                if directory == root:
+                    break
+                directory = directory.parent
+
         def scan(batch, *, grouped=False, config=False):
             nonlocal incomplete, searched
+            for parent in {os.path.dirname(name) for name in batch}:
+                check_rules(base / parent)
             paths, excluded, classified = _classify(rg, base, batch, config)
             if not classified:
                 if grouped:
