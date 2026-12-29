@@ -28,6 +28,23 @@ class SharedExcludeTests(unittest.TestCase):
         self.global_file.parent.mkdir()
         self.enterContext(patch.dict(os.environ, HOME=str(base), USERPROFILE=str(base), XDG_CONFIG_HOME=str(base)))
 
+    def test_cli_anchored_globs_in_shared_subfolder(self):
+        self.exclude.write_text("*.tmp\n")
+        src = self.tree / "src"
+        src.mkdir()
+        (self.tree / "hit.txt").rename(src / "hit.txt")
+        self.assertEqual(explain("needle", src, "!/hit.txt")["status"], "no_files")
+        self.assertEqual(explain("needle", src, "/hit.txt")["status"], "matched")
+
+    def test_cli_empty_glob_before_shared_listing_limit(self):
+        self.exclude.write_text("*.tmp\n")
+        for index in range(30):
+            (self.tree / f"unrelated-{index}.txt").touch()
+        with patch("diditsearch.explain._OUTPUT_LIMIT", 256):
+            result = explain("needle", self.tree, "*.absent")
+        self.assertEqual(result["status"], "no_files")
+        self.assertTrue(result["coverage_complete"])
+
     def test_malformed_shared_rule(self):
         self.exclude.write_text("[z-a]\n")
         result = diagnose_search(self.tree, "needle")
@@ -36,7 +53,10 @@ class SharedExcludeTests(unittest.TestCase):
         self.assertNotIn("private-admin", json.dumps(result))
         self.assertNotIn("[z-a]", json.dumps(result))
         self.assertEqual(result["matching_files"], 1)
-        self.assertEqual(explain("needle", self.tree)["status"], "matched")
+        self.assertEqual(result["files_searched"], 1)
+        for pattern, status in (("needle", "matched"), ("absent", "partial")):
+            report = explain(pattern, self.tree)
+            self.assertEqual((report["status"], report["files_searched"]), (status, 1))
         self.assertEqual(diagnose_search(self.tree, "absent")["next_step"]["action"], "review_ignore_rules")
 
     def test_parent_ignore_disables_shared_exclusion(self):

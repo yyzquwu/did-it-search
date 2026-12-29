@@ -123,7 +123,8 @@ class _Ripgrep:
         # A checkout inside a bare repository starts a new source tree.
         if directory in self.metadata:
             return self.metadata[directory]
-        for path in reversed((directory, *directory.parents)):
+        paths = (directory,) if directory.parent in self.metadata else (directory, *directory.parents)
+        for path in reversed(paths):
             if path in self.metadata:
                 continue
             self.remaining()
@@ -333,9 +334,9 @@ def _workspace_walk(rg, root, target, hidden, glob=None, candidates=None):
     if parts and glob and not glob.startswith("#"):
         prefix = "/" + "/".join(map(_literal_glob, parts)) + "/"
         if glob.startswith("!"):
-            glob = "!" + prefix + ("" if "/" in glob.removesuffix("/") else "**/") + glob[1:]
+            glob = "!" + prefix + ("" if "/" in glob.removesuffix("/") else "**/") + glob[1:].removeprefix("/")
         elif "/" in glob:
-            glob = prefix + glob
+            glob = prefix + glob.removeprefix("/")
     if glob:
         opts = ("--glob", glob, *opts)
 
@@ -679,16 +680,6 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         root = _walk_root(base, workspace)
         glob_args = ("--glob", glob) if glob is not None else ()
         explicit = not directory or bool(glob and not glob.startswith(("!", "#") if workspace else "!"))
-        scope = set()
-        if not directory:
-            scope = _selected(rg, target, False, glob, workspace)
-        elif workspace is not None and explicit:
-            # A quiet name-only probe can prove a glob empty without printing
-            # every unrelated filename. Include hidden and ignored candidates.
-            code, _, err = rg.run(target, *_LIST, "--quiet", "--no-ignore", "--hidden", *glob_args,
-                                 *_METADATA, "--", ".")
-            if code == 1 and not err:
-                return _result("no_files", "No files were selected by the requested scope.", 0, coverage_complete=True)
         outer = None
         if (root / ".git").exists():
             rg.metadata[root] = False
@@ -697,6 +688,16 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                           if (p / ".ignore").is_file() or (p / ".rgignore").is_file()), None)
             if outer is None and (exclude := _shared_exclude(root)):
                 rg.shared[root] = exclude
+        scope = set()
+        if not directory:
+            scope = _selected(rg, target, False, glob, workspace)
+        elif explicit and (workspace is not None or rg.shared):
+            # A quiet name-only probe can prove a glob empty without printing
+            # every unrelated filename. Include hidden and ignored candidates.
+            code, _, err = rg.run(target, *_LIST, "--quiet", "--no-ignore", "--hidden", *glob_args,
+                                 *_METADATA, "--", ".")
+            if code == 1 and not err:
+                return _result("no_files", "No files were selected by the requested scope.", 0, coverage_complete=True)
         if not directory and rg.in_metadata(base):
             return _result("no_files", "Git metadata is outside the search scope.", 0, coverage_complete=True)
         if directory and workspace is None and not rg.shared:
@@ -839,6 +840,8 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         for batch in batches():
             scan(batch)
         if rg.bad_shared:
+            if not incomplete and not filter_reason:
+                count = searched
             if matches is not None:
                 matches.bad_shared = True
             raise _IgnoreParseError("Ripgrep could not parse shared ignore rules.")
