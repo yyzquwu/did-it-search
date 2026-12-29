@@ -79,6 +79,10 @@ For a local [MCP](https://modelcontextprotocol.io/specification/2025-11-25/serve
 
 In this checkout (unreleased), agent calls also accept `ignore_case` (boolean, default `false`). For example, `{"pattern":"cache_ttl","ignore_case":true}` also matches `Cache_Ttl` and `CACHE_TTL`. This applies only to literal text. The pinned PyPI version above requires case-sensitive searches.
 
+The unreleased checkout adds an optional `summary` to agent replies. A finished `partial` search can say “No match. Checked all searchable text files in scope.” and count ignored, hidden and binary files. You can report that scoped miss even when exclusions remain. With incomplete coverage, the summary names a binding limit when known and warns that a match count may grow.
+
+Review suggestions use only the filtered examples. `review_file` can point to an explicitly requested file or a likely text file whose name fits the pattern or a positive glob. If only hidden folders fit the glob, `review_exclusions` can name a folder to inspect with approval.
+
 ## Test a search tool
 
 I use the fixtures to check both sides of a change. A fix that finds a missing caller by searching a broader directory can also return a match outside the requested scope.
