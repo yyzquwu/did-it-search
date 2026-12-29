@@ -72,6 +72,10 @@ def diagnose_search(root, pattern, path=".", glob=None, *, timeout=5.0, ignore_c
     for name, value, limit in (("pattern", pattern, 4096), ("path", path, 1024), ("glob", glob, 512)):
         if name == "glob" and value is None:
             continue
+        if name == "glob" and not isinstance(value, str):
+            if isinstance(value, list):
+                raise ValueError("Expected one glob string. Retry with braces to combine extensions, e.g. *.{ts,tsx}.")
+            raise ValueError("Expected one glob string.")
         if (not isinstance(value, str) or not 0 < len(value) <= limit or "\0" in value
                 or any("\ud800" <= c <= "\udfff" for c in value)):
             raise ValueError(f"Expected a valid {name} of 1 to {limit} characters.")

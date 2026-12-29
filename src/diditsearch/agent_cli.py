@@ -19,6 +19,7 @@ _REVIEW_STEPS = (
 _TOOLS = {
     "diagnose_search": (
         "Check what a literal search covered (case-sensitive by default). Paths are workspace-relative. "
+        "coverage_complete=true means exclusions were accounted for in scope, not that every file was searched. "
         f"{_MATCHING_FILES} "
         "skipped_paths_withheld flags sampled skipped paths rejected by the output filter, "
         "and its absence does not mean every skipped name is listed. "
@@ -59,7 +60,7 @@ def _call(name, args, root):
         raise ValueError("Expected a known tool and a JSON argument object.")
     _, params, required, _ = _TOOLS[name]
     if not set(required) <= args.keys() <= params.keys():
-        raise ValueError("Check the required and allowed arguments in the tool schema.")
+        raise ValueError(f"Required: {', '.join(required)}. Accepted arguments: {', '.join(params)}.")
     return diagnose_search(root, **args)
 
 
