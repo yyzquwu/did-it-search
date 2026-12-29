@@ -70,6 +70,7 @@ Only `pattern` is required. Literal matching is case-sensitive by default. Set `
 - Check `next_step` and ask before actions marked `requires_approval`. A likely caller can prompt `review_file`, a hidden folder can prompt `review_exclusions`, and a malformed rule can prompt `review_ignore_rules`.
 - A miss for a pattern like `begin.*end` can include “Searched as literal text.” The tool does not run it as a regular expression.
 - After a miss, the agent tool can spend up to 250 ms total rechecking the same files for different capitalization and searching additional visible text files under the same directory without a filename glob. These checks can time out. They leave the original counts intact. Ask before retrying without the glob (`review_glob`).
+- **Not in 0.9.0 yet** — For `review_variant`, inspect `path` at the one-based `line` for a possible spacing, quote or name-style variant, including wrapped text. This last check shares the 250 ms budget and leaves literal counts intact.
 - For `retry_ignore_case`, repeat the pattern, path and glob with `ignore_case: true`. If a very large search still returns `partial`, narrow the scope.
 
 ## Search limits

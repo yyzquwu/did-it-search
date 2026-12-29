@@ -63,6 +63,7 @@ class _Matches:
     def __init__(self):
         self.case_hit = False
         self.glob_hit = False
+        self.variant = None
         self.ignore_parse_error = False
         self.ripgrep_error = None
         self.encoding_note = None
@@ -745,6 +746,59 @@ def _classify(rg, base, batch, use_config):
     return paths, excluded, clean and verified
 
 
+_VARIANT_NOTE = "Text found with different spacing, quotes or name style."
+_NAME_BREAK = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|(?<=[^\W_])[_-](?=[^\W_])")
+
+
+def _variant_regex(pattern):
+    # Short names and punctuation alone give too many unrelated candidates.
+    if len(pattern) > 4096 or sum(c.isalnum() for c in pattern) < 8:
+        return None
+    # Insert possible whitespace only at common formatting boundaries.
+    spaced = re.sub(r"(?<=[(:,=])(?=\S)|(?<=\S)(?=[=(])", " ", pattern)
+    parts = []
+    for token in re.findall(r"""\s+|['"]|[^\s'"]+""", spaced):
+        if token.isspace():
+            parts.append(r"\s*")
+        elif token in ("'", '"'):
+            parts.append("""["']""")
+        else:
+            parts.append(r"[_-]?".join(map(re.escape, _NAME_BREAK.split(token))))
+    regex = "".join(parts)
+    if regex == re.escape(pattern):
+        return None
+    # A standalone name should not point into a longer identifier.
+    if re.fullmatch(r"[^\W_]+(?:[_-][^\W_]+)*", pattern):
+        return rf"\b{regex}\b"
+    return regex
+
+
+def _variant_location(rg, base, batches, regex):
+    # Reuse only classified text names. Never walk the directory a second time.
+    if len(batches) == 1:
+        paths, config = batches[0]
+    else:
+        paths = [name for batch, _ in batches for name in batch]
+        config = (sys.getfilesystemencoding() == "utf-8" and
+                  all(name.isprintable() and not name[-1].isspace() for name in paths))
+        if config and sum(len(name.encode()) + 1 for name in paths) > _GLOB_LIMIT:
+            return None
+    # Replace even a multiline match with a constant. No source line or
+    # matched bytes are needed to point an agent to its starting line.
+    multiline = ("--multiline",) if r"\s*" in regex else ()
+    flags = ("--with-filename", "--line-number", "--only-matching", "--replace=X",
+             "--ignore-case", *multiline, "-e", regex)
+    code, out, err = _run_scan(rg, base, flags, paths, config)
+    rg.remaining()
+    if code or err:
+        return None
+    name, _, record = out.partition(b"\0")
+    line = re.match(rb"([1-9][0-9]{0,18}):X\r?\n", record)
+    filename = os.fsdecode(bytes(name))
+    if line and filename in paths:
+        return base / filename, int(line[1])
+
+
 def _hit_without_glob(rg, root, outer, target, eligible, literal, limit, listing):
     # Bound path decoding and sorting between deadline checks.
     rg.left = min(rg.left, 128 * 1024)
@@ -1021,7 +1075,7 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         probe_case = matches is not None and not ignore_case and (
             not pattern.isascii() or pattern.lower() != pattern.upper()
         )
-        case_batches = []
+        probe_batches = []
         filter_reason = None
         used_fallback = False
 
@@ -1080,8 +1134,8 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                 searched += len(paths)
                 if check_utf8 and not matched:
                     text_names.extend(paths)
-                if probe_case and not matched:
-                    case_batches.append((paths, config))
+                if not matched:
+                    probe_batches.append((paths, config))
                 incomplete |= not clean
             if grouped or (config and classified):
                 record_binary(excluded)
@@ -1271,12 +1325,14 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
             if matches is not None:
                 matches.encoding_note = encoding_note
     # Preserve explicit directory restrictions and exclusions. Try the
-    # original scope first and share one deadline across both optional checks.
+    # original scope first and share one deadline across all optional checks.
     probe_glob = (matches is not None and directory and searched and explicit
                   and "/" not in glob and "\\" not in glob and glob != "*")
-    if (case_batches or probe_glob) and not matched and not extra_detail:
+    if probe_batches and not matched and not extra_detail:
         rg.deadline = min(rg.deadline, time.monotonic() + _PROBE_SECONDS)
         try:
+            case_failed = False
+            case_batches = probe_batches if probe_case else ()
             for paths, config in case_batches:
                 # No ordered output is needed for this existence check.
                 threads = ("--threads=4",) if len(paths) >= _LARGE_TREE else ()
@@ -1285,9 +1341,20 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                 rg.remaining()
                 if err or code != 1:
                     matches.case_hit = code == 0 and not err
+                    case_failed = not matches.case_hit
                     break
             if probe_glob and not matches.case_hit:
                 matches.glob_hit = _hit_without_glob(rg, root, outer, target, eligible, literal, limit, listing)
+            if matches is None or not (case_failed or matches.case_hit or matches.glob_hit
+                                       or matches.ignore_parse_error):
+                rg.remaining()
+                regex = _variant_regex(pattern)
+                if regex and (location := _variant_location(rg, base, probe_batches, regex)):
+                    rg.remaining()
+                    if matches is None:
+                        detail += " " + _VARIANT_NOTE
+                    else:
+                        matches.variant = location
         except (_Incomplete, _ConfigUnavailable, OSError, ValueError):
             pass
     status = "matched" if matched else "partial" if ignored or binary or encoding_note else "no_match"

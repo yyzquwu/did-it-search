@@ -4,7 +4,7 @@ import os
 import re
 from pathlib import PurePath
 
-from .explain import _explain, _INVALID_UTF8, _Matches, _path, _rg_path
+from .explain import _explain, _INVALID_UTF8, _Matches, _path, _rg_path, _VARIANT_NOTE
 
 
 def _relative(name):
@@ -158,7 +158,15 @@ def diagnose_search(root, pattern, path=".", glob=None, *, timeout=5.0, ignore_c
         "matching_files": matches.count, "matching_paths": [p for p in hits if len(p) <= 1024 and _relative(p)],
         "next_step": _next(report, rel.as_posix(), glob, skipped, matches, pattern),
     }
+    if (matches.variant and result["next_step"]["action"] == "report_scoped_miss"
+            and not _REGEX_SYNTAX.search(pattern)):
+        file, line = matches.variant
+        name = file.relative_to(root).as_posix()
+        if len(name) <= 1024 and "\\" not in name and _relative(name):
+            result["next_step"] = {"action": "review_variant", "path": name, "line": line}
     if summary := _summary(report, matches, pattern):
+        if result["next_step"]["action"] == "review_variant":
+            summary += " " + _VARIANT_NOTE
         result["summary"] = summary
     if len(skipped) < len(report["skipped_paths"]):
         result["skipped_paths_withheld"] = True
