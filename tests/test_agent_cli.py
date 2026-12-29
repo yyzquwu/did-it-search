@@ -133,6 +133,117 @@ class AgentCliTests(unittest.TestCase):
                 hit = await client.call_tool(TOOL, {"pattern": "absent", "path": "missing"})
                 self.assertEqual(hit.structuredContent["status"], "missing_path")
 
+    @unittest.skipUnless(find_spec("mcp"), "Install the mcp extra to test stdio")
+    def test_mcp_worker_creation_failure(self):
+        asyncio.run(asyncio.wait_for(self.retry_search(), timeout=60))
+
+    async def retry_search(self):
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+
+        script = """
+import asyncio, sys
+from unittest.mock import Mock
+from diditsearch import agent_cli
+
+def fail_once(coro):
+    agent_cli.asyncio = asyncio
+    coro.close()
+    raise MemoryError("worker creation failed")
+
+agent_cli.asyncio = Mock(wraps=asyncio, create_task=fail_once)
+sys.exit(agent_cli.main())
+"""
+        params = StdioServerParameters(command=sys.executable, args=["-c", script, *self.scope, "--mcp"])
+        async with stdio_client(params) as streams:
+            async with ClientSession(*streams) as client:
+                await client.initialize()
+                error = await client.call_tool(TOOL, ARGS)
+                self.assertTrue(error.isError)
+                self.assertIn("worker creation failed", error.content[0].text)
+                reply = await client.call_tool(TOOL, ARGS)
+                self.assertFalse(reply.isError, reply.content)
+                self.assertEqual(reply.structuredContent["status"], "partial")
+
+    @unittest.skipUnless(find_spec("mcp"), "Install the mcp extra to test stdio")
+    def test_mcp_cancellation(self):
+        asyncio.run(asyncio.wait_for(self.cancel_search(), timeout=90))
+
+    async def cancel_search(self):
+        # A real child signals readiness before blocking. Record worker lifetimes
+        # independently of the SDK's cancellation replies.
+        script = """
+import sys, time
+from diditsearch import agent_cli
+from diditsearch.explain import _Ripgrep
+
+original = agent_cli._call
+def observe(name, args, root):
+    pattern = args['pattern']
+    with (root / 'events').open('a') as log:
+        print('start', pattern, file=log, flush=True)
+        try:
+            if pattern.startswith('slow'):
+                rg = _Ripgrep(time.monotonic() + 30, sys.executable)
+                code = f"import pathlib,time; pathlib.Path('{pattern}').touch(); time.sleep(60)"
+                rg.command = (sys.executable, '-c', code)
+                try:
+                    rg.run(root)
+                finally:
+                    # Keep cleanup pending through a duplicate cancel and a ping.
+                    (root / 'stopping').touch()
+                    while not (root / 'release').exists():
+                        time.sleep(0.05)
+            return original(name, args, root)
+        finally:
+            print('end', pattern, file=log)
+
+agent_cli._call = observe
+sys.exit(agent_cli.main())
+"""
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", script, *self.scope, "--mcp",
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        def send(method, params, **fields):
+            msg = dict(jsonrpc="2.0", method=method, params=params, **fields)
+            proc.stdin.write(json.dumps(msg).encode() + b"\n")
+
+        def call(i, pattern):
+            send("tools/call", dict(name=TOOL, arguments=dict(pattern=pattern)), id=i)
+
+        async def started(pattern):
+            while not (self.root / pattern).exists():
+                await asyncio.sleep(0.05)
+
+        try:
+            send("initialize", dict(protocolVersion="2025-11-25", capabilities={},
+                                    clientInfo=dict(name="test", version="1")), id=0)
+            self.assertIn("result", json.loads(await proc.stdout.readline()))
+            send("notifications/initialized", {})
+            call(1, "slow1")
+            await started("slow1")
+            call(2, "queued")
+            for i in (2, 1):
+                send("notifications/cancelled", dict(requestId=i))
+                self.assertEqual(json.loads(await proc.stdout.readline())["id"], i)
+            await asyncio.wait_for(started("stopping"), timeout=15)
+            send("notifications/cancelled", dict(requestId=1))
+            call(3, "normal")
+            send("ping", {}, id=4)
+            self.assertEqual(json.loads(await proc.stdout.readline())["id"], 4)
+            (self.root / "release").touch()
+            reply = json.loads(await asyncio.wait_for(proc.stdout.readline(), timeout=15))
+            self.assertEqual(reply["id"], 3)
+            self.assertFalse(reply["result"].get("isError"))
+            events = (self.root / "events").read_text().splitlines()
+            self.assertEqual(events, ["start slow1", "end slow1", "start normal", "end normal"])
+        finally:
+            (self.root / "release").touch()
+            proc.stdin.close()
+            await proc.wait()
+        self.assertEqual((proc.returncode, await proc.stderr.read()), (0, b""))
+
 
 class AgentEvidenceTests(unittest.TestCase):
     def setUp(self):

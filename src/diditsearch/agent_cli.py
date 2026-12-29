@@ -5,8 +5,10 @@ import asyncio
 import json
 import sys
 from importlib.metadata import version
+from threading import Event
 
 from .agent import _scope, diagnose_search
+from .explain import _cancel_search
 
 _PATHS = {"type": "array", "maxItems": 3, "items": {"type": "string"}}
 _MATCHING_FILES = ("matching_files counts distinct matching file paths. Hard links count separately. "
@@ -90,9 +92,28 @@ async def _serve(root):
     # Share validation with JSON mode. Never echo client input in validation errors.
     @server.call_tool(validate_input=False)
     async def call(name, arguments):
-        async with lock:
-            result = await asyncio.to_thread(_call, name, arguments, root)
+        # The request can end immediately on cancellation. Only the worker
+        # releases the lock, after the child and temporary files are gone.
+        await lock.acquire()
+        try:
+            stop = Event()
+            _cancel_search.set(stop)
+            worker = asyncio.create_task(asyncio.to_thread(_call, name, arguments, root))
+            worker.add_done_callback(finished)
+        except BaseException:
+            lock.release()
+            raise
+        try:
+            result = await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            stop.set()
+            raise
         return [TextContent(type="text", text=json.dumps(result, separators=(",", ":")))], result
+
+    def finished(worker):
+        lock.release()
+        if not worker.cancelled():
+            worker.exception()  # Retrieve errors even if the requester has gone away.
 
     sys.stdout.reconfigure(encoding="utf-8", newline="\n")
     async with stdio_server(stdout=anyio.wrap_file(sys.stdout)) as streams:

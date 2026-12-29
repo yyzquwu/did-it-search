@@ -8,14 +8,16 @@ import subprocess
 import sys
 import time
 from contextlib import ExitStack
+from contextvars import ContextVar
 from heapq import nsmallest
 from itertools import chain, groupby, islice
 from pathlib import Path
 from queue import Empty, SimpleQueue
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Event, Thread
 from typing import Literal, TypedDict
 
+_cancel_search = ContextVar[Event | None]("cancel_search", default=None)
 _OUTPUT_LIMIT = 4 * 1024 * 1024
 _PROCESS_LIMIT = 64
 _PROBE_SECONDS = 0.25
@@ -147,6 +149,7 @@ def _git_head(path):
 
 class _Ripgrep:
     def __init__(self, deadline, executable):
+        self.stop = _cancel_search.get()
         self.metadata = {}
         self.deadline = deadline
         self.left = _OUTPUT_LIMIT
@@ -180,6 +183,8 @@ class _Ripgrep:
         return inside
 
     def remaining(self):
+        if self.stop is not None and self.stop.is_set():
+            raise _Limit("Search cancelled.")
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
             raise _Limit("Search exceeded its time limit.")
@@ -226,10 +231,11 @@ class _Ripgrep:
 
             def wait(operation):
                 # Both queue and OS waits have platform-specific upper bounds.
-                # For very long searches, recheck the deadline one day at a time.
+                # Poll only cancellable searches while waiting on a silent child.
+                interval = 0.05 if self.stop is not None else 86400
                 while True:
                     try:
-                        return operation(timeout=min(self.remaining(), 86400))
+                        return operation(timeout=min(self.remaining(), interval))
                     except (Empty, subprocess.TimeoutExpired):
                         continue
 
