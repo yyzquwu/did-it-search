@@ -76,6 +76,19 @@ class ActionTests(unittest.TestCase):
                         str(self.checkout / path)], cwd=self.project, env={**os.environ, "PI_OFFLINE": "1"},
                        capture_output=True, check=True, timeout=180)
         sha = self.commit(path)
+
+        self.write_pi("No matches found\r\nwarning:1: diagnostics")
+        for args in (["check", "--tool", "pi", "--case", "hit"], ["compare", "--baseline", str(self.checkout / path)]):
+            with self.subTest(command=args[0]):
+                run = subprocess.run([sys.executable, "-I", "-m", "diditsearch", *args, "--json"],
+                                     cwd=self.project, capture_output=True, timeout=180)
+                self.assertEqual(run.returncode, 2, run.stdout)
+                self.assertIn(b"Unrecognized Pi grep output", run.stdout)
+        code, summary = self.run_action("push")
+        self.assertEqual(code, 2, summary)
+        self.assertIn("— ERROR", summary)
+
+        self.write_pi("file:1: café")
         (self.checkout / path).write_text("{broken PR baseline", encoding="utf-8")
         head = self.commit(path)
         self.event.write_text(json.dumps({"pull_request": {"base": {"sha": head}}}), encoding="utf-8")
