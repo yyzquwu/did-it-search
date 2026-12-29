@@ -449,6 +449,38 @@ class AgentTests(unittest.TestCase):
         with patch("diditsearch.explain._PROBE_SECONDS", 0):
             self.check("no_match", 1, "report_scoped_miss", glob="*.cpp")
 
+    def test_variant_whole_phrase_and_first_visible_line(self):
+        self.put("sample", "superUsernameBackup\nuser  nameSuffix\n" + "\n" * 248 + "  user  name\n--no-ignore-parent")
+        for query in ("user name", " user name "):
+            result = self.check("no_match", 1, "review_variant", pattern=query)
+            self.assertEqual(result["next_step"]["line"], 251)
+        for query in ("ignoreParent", "noIgnore"):
+            self.check("no_match", 1, "report_scoped_miss", pattern=query)
+        self.check("no_match", 1, "review_variant", pattern="noIgnoreParent")
+
+    def test_variant_cli_case_only(self):
+        file = self.put("sample", "PLEASE WAIT")
+        self.assertIn("capitalization", explain("please wait", file)["detail"])
+        self.check("no_match", 1, "retry_ignore_case", pattern="please wait")
+
+    def test_variant_rechecks_parent_after_scan(self):
+        self.put("src/main.py", "search_parallel")
+        run = _Ripgrep.run
+
+        def swap(rg, cwd, *args, **kwargs):
+            result = run(rg, cwd, *args, **kwargs)
+            if "--replace=X" in args:
+                folder = self.root / "src"
+                moved = folder.rename(self.root / "moved")
+                try:
+                    folder.symlink_to(moved, target_is_directory=True)
+                except OSError:
+                    folder.mkdir()
+            return result
+
+        with patch.object(_Ripgrep, "run", swap):
+            self.check("no_match", 1, "report_scoped_miss", "src", pattern="searchParallel")
+
     def test_variant_location_without_source_or_literal_counts(self):
         for query, spelling in [
             ("searchParallel", "search_parallel"), ("search_parallel", "SEARCH-Parallel"),

@@ -754,8 +754,10 @@ def _variant_regex(pattern):
     # Short names and punctuation alone give too many unrelated candidates.
     if len(pattern) > 4096 or sum(c.isalnum() for c in pattern) < 8:
         return None
+    # Outer whitespace is optional. Never consume a preceding blank line.
+    text = pattern.strip()
     # Insert possible whitespace only at common formatting boundaries.
-    spaced = re.sub(r"(?<=[(:,=])(?=\S)|(?<=\S)(?=[=(])", " ", pattern)
+    spaced = re.sub(r"(?<=[(:,=])(?=\S)|(?<=\S)(?=[=(])", " ", text)
     parts = []
     for token in re.findall(r"""\s+|['"]|[^\s'"]+""", spaced):
         if token.isspace():
@@ -767,9 +769,11 @@ def _variant_regex(pattern):
     regex = "".join(parts)
     if regex == re.escape(pattern):
         return None
-    # A standalone name should not point into a longer identifier.
-    if re.fullmatch(r"[^\W_]+(?:[_-][^\W_]+)*", pattern):
-        return rf"\b{regex}\b"
+    # A single hyphen joins words. A double dash can start an option.
+    if text[0].isalnum():
+        regex = r"(?m:^|[^\w\n-]|(?:^|[^\w\n])-)" + regex
+    if text[-1].isalnum():
+        regex += r"(?m:$|[^\w\n-]|-(?:$|[^\w\n]))"
     return regex
 
 
@@ -796,7 +800,9 @@ def _variant_location(rg, base, batches, regex):
     line = re.match(rb"([1-9][0-9]{0,18}):X\r?\n", record)
     filename = os.fsdecode(bytes(name))
     if line and filename in paths:
-        return base / filename, int(line[1])
+        file = _path(base / filename)
+        if file.is_relative_to(base) and file.is_file():
+            return file, int(line[1])
 
 
 def _hit_without_glob(rg, root, outer, target, eligible, literal, limit, listing):
@@ -1352,7 +1358,7 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                 if regex and (location := _variant_location(rg, base, probe_batches, regex)):
                     rg.remaining()
                     if matches is None:
-                        detail += " " + _VARIANT_NOTE
+                        detail += " Text found with different spacing, quotes, name style or capitalization."
                     else:
                         matches.variant = location
         except (_Incomplete, _ConfigUnavailable, OSError, ValueError):

@@ -50,8 +50,7 @@ _TOOLS = {
                                       "up to 250 ms total checking other capitalization and visible text files "
                                       "in the same folder without the filename glob, but review_glob still "
                                       "requires approval. Checks can time out without a hint. "
-                                      "Not in 0.9.0 yet: review_variant means inspect path at line (one-based) "
-                                      "for a spacing, quote or name variant under the same time budget."}},
+                                      "For review_variant, inspect path at line (one-based) for a possible variant."}},
     ),
 }
 
