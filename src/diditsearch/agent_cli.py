@@ -5,8 +5,10 @@ import asyncio
 import json
 import sys
 from importlib.metadata import version
+from threading import Event
 
 from .agent import _scope, diagnose_search
+from .explain import _cancel_search
 
 _PATHS = {"type": "array", "maxItems": 3, "items": {"type": "string"}}
 _MATCHING_FILES = ("matching_files counts distinct matching file paths. Hard links count separately. "
@@ -89,12 +91,36 @@ async def _serve(root):
     @server.call_tool(validate_input=False)
     async def call(name, arguments):
         async with lock:
-            result = await asyncio.to_thread(_call, name, arguments, root)
+            # to_thread copies the request context. Keep the lock until the
+            # worker has reaped its child and removed any temporary files.
+            stop = Event()
+            _cancel_search.set(stop)
+            worker = asyncio.create_task(asyncio.to_thread(_call, name, arguments, root))
+            try:
+                result = await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                stop.set()
+                with anyio.CancelScope(shield=True):
+                    await asyncio.gather(worker, return_exceptions=True)
+                raise
         return [TextContent(type="text", text=json.dumps(result, separators=(",", ":")))], result
 
-    sys.stdout.reconfigure(encoding="utf-8", newline="\n")
-    async with stdio_server(stdout=anyio.wrap_file(sys.stdout)) as streams:
-        await server.run(*streams, server.create_initialization_options())
+    async def lines():
+        async for line in anyio.wrap_file(sys.stdin):
+            yield line
+        # Older SDKs wait for all queued requests on EOF.
+        session.cancel()
+
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+    # Own the output buffer so a disconnect during a cancellation reply
+    # cannot leave a failed flush for interpreter shutdown.
+    try:
+        with open(sys.stdout.fileno(), "w", encoding="utf-8", newline="\n", closefd=False) as output:
+            with anyio.CancelScope() as session:
+                async with stdio_server(stdin=lines(), stdout=anyio.wrap_file(output)) as streams:
+                    await server.run(*streams, server.create_initialization_options())
+    except* BrokenPipeError:
+        pass
 
 
 def main():
