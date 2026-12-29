@@ -18,7 +18,7 @@ from typing import Literal, TypedDict
 
 _OUTPUT_LIMIT = 4 * 1024 * 1024
 _PROCESS_LIMIT = 64
-_CASE_PROBE_SECONDS = 0.25
+_PROBE_SECONDS = 0.25
 _ARG_LIMIT = 24_000
 _GLOB_LIMIT = 1024 * 1024
 _METADATA = ("--iglob" if os.name == "nt" else "--glob", "!**/.git")
@@ -60,6 +60,7 @@ class ExplainReport(TypedDict):
 class _Matches:
     def __init__(self):
         self.case_hit = False
+        self.glob_hit = False
         self.ignore_parse_error = False
         self.encoding_note = None
         self.limit = None
@@ -669,6 +670,29 @@ def _classify(rg, base, batch, use_config):
     return paths, excluded, clean and verified
 
 
+def _hit_without_glob(rg, root, outer, target, eligible, literal, limit):
+    # Positive globs can expose hidden paths. Recompute normal visibility
+    # with the same workspace and parent rules before reading any extra file.
+    # Bound path decoding and sorting between deadline checks.
+    rg.left = min(rg.left, 128 * 1024)
+    visible, incomplete = _workspace_paths(rg, root, outer, target, False)
+    if incomplete:
+        return False
+    visible.difference_update(eligible)
+    if outer is not None:
+        visible = _restricted(rg, outer, target, visible, "--hidden", "--no-ignore-vcs")
+    for batch in _batches(visible, target, limit):
+        paths, _, clean = _classify(rg, target, batch, False)
+        if not clean:
+            return False
+        if paths:
+            code, _, err = _run_scan(rg, target, ("--quiet", *literal), paths, False)
+            rg.remaining()
+            if err or code != 1:
+                return code == 0 and not err
+    return False
+
+
 def _inventory(rg, target, suffix, known, *, hidden=False):
     # Count only additional names. Hidden exclusions have their own allowance
     # and are collected after the visible verdict and examples are known.
@@ -1156,11 +1180,12 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
             extra_detail = " " + encoding_note
             if matches is not None:
                 matches.encoding_note = encoding_note
-    # Replay only verified text batches after all required work. A quiet hit
-    # needs no filenames or stats and never contributes to the exact counts.
-    if case_batches and not matched and not extra_detail:
-        # This is the final scan. Share one shorter deadline across all batches.
-        rg.deadline = min(rg.deadline, time.monotonic() + _CASE_PROBE_SECONDS)
+    # Preserve explicit directory restrictions and exclusions. Try the
+    # original scope first and share one deadline across both optional checks.
+    probe_glob = (matches is not None and directory and searched and explicit
+                  and "/" not in glob and "\\" not in glob and glob != "*")
+    if (case_batches or probe_glob) and not matched and not extra_detail:
+        rg.deadline = min(rg.deadline, time.monotonic() + _PROBE_SECONDS)
         try:
             for paths, config in case_batches:
                 # No ordered output is needed for this existence check.
@@ -1171,7 +1196,9 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                 if err or code != 1:
                     matches.case_hit = code == 0 and not err
                     break
-        except (_Incomplete, _ConfigUnavailable, OSError):
+            if probe_glob and not matches.case_hit:
+                matches.glob_hit = _hit_without_glob(rg, root, outer, target, eligible, literal, limit)
+        except (_Incomplete, _ConfigUnavailable, OSError, ValueError):
             pass
     status = "matched" if matched else "partial" if ignored or binary or encoding_note else "no_match"
     return _result(status, detail + _skip_note(ignored, hidden, binary) + extra_detail, searched,
