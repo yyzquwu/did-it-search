@@ -4,7 +4,7 @@ import os
 import re
 from pathlib import PurePath
 
-from .explain import _explain, _INVALID_UTF8, _Matches, _path, _rg_path, _VARIANT_NOTE
+from .explain import _explain, _Incomplete, _INVALID_UTF8, _Matches, _path, _rg_path, _TimeLimit, _VARIANT_NOTE
 
 
 def _relative(name):
@@ -12,6 +12,10 @@ def _relative(name):
     return (bool(name) and name.isprintable() and not name.startswith(("/", "\\")) and ":" not in name
             and all(p != ".." and p.casefold() != ".git" and (p == "." or not p.endswith((" ", ".")))
                     for p in name.replace("\\", "/").split("/")))
+
+
+def _safe_path(name):
+    return len(name) <= 1024 and "\\" not in name and _relative(name)
 
 
 def _scope(root, path):
@@ -150,7 +154,7 @@ def diagnose_search(root, pattern, path=".", glob=None, *, timeout=5.0, ignore_c
     skipped = []
     for item in report["skipped_paths"]:
         name = (base / item["path"]).as_posix()
-        if len(name) <= 1024 and "\\" not in name and _relative(name):
+        if _safe_path(name):
             skipped.append({"path": name, "kind": item["kind"], "is_dir": item["is_dir"]})
     result = {
         "schema_version": 1, "status": report["status"], "coverage_complete": report["coverage_complete"],
@@ -158,15 +162,27 @@ def diagnose_search(root, pattern, path=".", glob=None, *, timeout=5.0, ignore_c
         "matching_files": matches.count, "matching_paths": [p for p in hits if len(p) <= 1024 and _relative(p)],
         "next_step": _next(report, rel.as_posix(), glob, skipped, matches, pattern),
     }
-    if (matches.variant and result["next_step"]["action"] == "report_scoped_miss"
+    summary = _summary(report, matches, pattern)
+    if (result["next_step"]["action"] in {"report_scoped_miss", "review_scope"}
             and not _REGEX_SYNTAX.search(pattern)):
-        file, line = matches.variant
-        name = file.relative_to(root).as_posix()
-        if len(name) <= 1024 and "\\" not in name and _relative(name):
-            result["next_step"] = {"action": "review_variant", "path": name, "line": line}
-    if summary := _summary(report, matches, pattern):
-        if result["next_step"]["action"] == "review_variant":
-            summary += " " + _VARIANT_NOTE
+        if matches.glob_incomplete:
+            summary += " Check without the glob incomplete."
+        if matches.variant and result["next_step"]["action"] == "report_scoped_miss":
+            file, line = matches.variant
+            name = file.relative_to(root).as_posix()
+            if _safe_path(name):
+                result["next_step"] = {"action": "review_variant", "path": name, "line": line}
+                summary += " " + _VARIANT_NOTE
+        if matches.probe_path and result["next_step"]["action"] != "review_variant":
+            try:
+                if name := matches.probe_path(_safe_path):
+                    summary += " Match found outside this path."
+                    result["next_step"] = dict(action="review_path", path=name, glob=glob, requires_approval=True)
+            except _TimeLimit:
+                summary += " Check outside this path incomplete."
+            except (_Incomplete, OSError, ValueError):
+                pass
+    if summary:
         result["summary"] = summary
     if len(skipped) < len(report["skipped_paths"]):
         result["skipped_paths_withheld"] = True

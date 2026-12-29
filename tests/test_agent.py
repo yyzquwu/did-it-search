@@ -3,6 +3,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import unittest
 from contextlib import chdir
 from pathlib import Path
@@ -11,7 +12,7 @@ from unittest.mock import patch
 
 from diditsearch.agent import diagnose_search
 from diditsearch.explain import (
-    _explain, _git_head, _prune, _REJECT_CONFIG, _REJECT_REQUIRE_GIT, _Ripgrep, explain,
+    _explain, _git_head, _OutputLimit, _prune, _REJECT_CONFIG, _REJECT_REQUIRE_GIT, _Ripgrep, explain,
 )
 
 
@@ -395,6 +396,171 @@ class AgentTests(unittest.TestCase):
         hit = self.check("matched", 1, "report_match", pattern=r"actual\s+text")
         self.assertNotIn("literal", hit["summary"])
 
+    def test_slash_glob_skips_workspace_probe(self):
+        self.put("docs/lib/example.py", "other")
+        self.put("lib/example.py")
+        with patch.object(_Ripgrep, "run", autospec=True, side_effect=_Ripgrep.run) as run:
+            miss = self.check("no_match", 1, "report_scoped_miss", "docs", "lib/*.py")
+        self.assertEqual(miss["summary"], "No match in the 1 text file searched.")
+        self.assertFalse(any("--line-buffered" in call.args for call in run.call_args_list))
+
+    def test_candidate_exception_charges_both_pipes_and_releases_reservation(self):
+        rg = _Ripgrep(time.monotonic() + 10, sys.executable)
+        rg.command = (sys.executable, "-c")
+        rg.left = 100
+
+        def fail(name):
+            rg.left -= 3  # Simulate output from a nested verification.
+            raise ValueError("verification failed")
+
+        script = "import os; os.write(2, b'error'); os.write(1, b'file\\n')"
+        with self.assertRaisesRegex(ValueError, "verification failed"):
+            rg.run(self.root, script, candidate=fail)
+        self.assertEqual(rg.left, 100 - 3 - 5 - 5)
+        rg.left = 1
+        with self.assertRaises(_OutputLimit):
+            rg.run(self.root, script)
+        self.assertEqual(rg.left, 0)
+
+    @patch("diditsearch.explain._PROBE_SECONDS", 3)
+    def test_outside_path_preserves_scope_and_local_hints(self):
+        self.put("docs/read.py", "other")
+        self.put("packages/sub/main.py")
+        miss = self.check("no_match", 1, "review_path", "docs", "*.py")
+        self.assertEqual(miss["matching_paths"], [])
+        self.assertEqual(miss["matching_files"], 0)
+        self.assertIn("Match found outside this path.", miss["summary"])
+        self.assertEqual(miss["next_step"], dict(action="review_path", path="packages/sub/main.py", glob="*.py",
+                                                 requires_approval=True))
+        self.check("matched", 1, "report_match", "packages/sub/main.py", "*.py")
+        self.put("docs/read.txt")
+        self.check("no_match", 1, "review_glob", "docs", "*.py")
+        self.put("docs/read.py", "Needle")
+        self.check("no_match", 1, "retry_ignore_case", "docs", "*.py")
+
+    @patch("diditsearch.explain._PROBE_SECONDS", 3)
+    def test_outside_path_miss_needs_one_process_and_no_workspace_listing(self):
+        self.put("docs/read", "other")
+        self.put("pkg/source", "unrelated")
+        with patch.object(_Ripgrep, "run", autospec=True, side_effect=_Ripgrep.run) as run:
+            miss = self.check("no_match", 1, "report_scoped_miss", "docs")
+        self.assertEqual(miss["summary"], "No match in the 1 text file searched.")
+        args = [call.args for call in run.call_args_list]
+        case = next(i for i, cmd in enumerate(args) if "--ignore-case" in cmd)
+        self.assertEqual(len(args), case + 2)
+        self.assertIn("--files-with-matches", args[-1])
+        self.assertIn("!/docs", args[-1])
+
+    @patch("diditsearch.explain._PROBE_SECONDS", 3)
+    def test_outside_path_stream_stops_on_verified_candidate(self):
+        self.put("docs/read", "other")
+        self.put("pkg/source")
+        self.put("unsafe/data")
+        self.put("fake/data", "unrelated")
+        self.put("bin/data", "needle\0")
+        self.put("skip/data")
+        self.put(".ignore", "skip/\n")
+        popen = subprocess.Popen
+        probes = []
+
+        def stream(command, **kwargs):
+            if "--line-buffered" in command:
+                # A newline in a name can split a record. Never trust the pieces.
+                output = b"../escape\nunsafe/data\nfake/data\nbin/data\nskip/data\npkg/source\n"
+                script = f"import sys,time; sys.stdout.buffer.write({output!r}); sys.stdout.flush(); time.sleep(5)"
+                proc = popen([sys.executable, "-c", script], **kwargs)
+                probes.append(proc)
+                return proc
+            return popen(command, **kwargs)
+
+        with (patch("subprocess.Popen", stream),
+              patch("diditsearch.agent._relative", lambda p: "unsafe" not in p)):
+            result = self.check("no_match", 1, "review_path", "docs")
+        self.assertEqual(result["next_step"]["path"], "pkg/source")
+        self.assertEqual(len(probes), 1)
+        self.assertIsNotNone(probes[0].returncode)
+        self.assertNotEqual(probes[0].returncode, 0)
+
+    @patch("diditsearch.explain._PROBE_SECONDS", 3)
+    def test_outside_path_names_a_safe_place(self):
+        self.put("docs/read", "other")
+        self.put("pkg/bad.py")
+        with patch("diditsearch.agent._relative", lambda p: "bad" not in p):
+            self.check("no_match", 1, "report_scoped_miss", "docs")
+
+    @patch("diditsearch.explain._PROBE_SECONDS", 3)
+    def test_outside_file_matches_when_followed(self):
+        self.put("docs/read.py", "other")
+        (self.root.parent / ".ignore").write_text("*.py\n")
+        for name, glob in (("top.py", "*.py"), ("pkg/.hidden.py", "*.py"), ("pkg/UPPER.PY", "!*.pyx")):
+            with self.subTest(name=name):
+                file = self.put(name)
+                step = self.check("no_match", 1, "review_path", "docs", glob)["next_step"]
+                self.assertEqual((step["path"], step["glob"]), (name, glob))
+                self.check("matched", 1, "report_match", step["path"], step["glob"])
+                file.unlink()
+
+    def test_withheld_variant_does_not_hide_outside_match(self):
+        self.put("docs/bad", "search_parallel")
+        self.put("src/main", "searchParallel")
+        with (patch("diditsearch.agent._relative", lambda path: "bad" not in path),
+              patch("diditsearch.explain._PROBE_SECONDS", 3)):
+            step = self.check("no_match", 1, "review_path", "docs", pattern="searchParallel")["next_step"]
+        self.assertEqual(step["path"], "src/main")
+
+    @patch("diditsearch.explain._PROBE_SECONDS", 3)
+    def test_outside_path_candidate_limit(self):
+        self.put("docs/read", "other")
+        self.put("archive/HEAD", "ref: refs/heads/main")
+        for name in ("config", "objects/obj", "refs/ref"):
+            self.put("archive/" + name)
+        with patch("diditsearch.explain._CANDIDATE_LIMIT", 2):
+            miss = self.check("no_match", 1, "report_scoped_miss", "docs")
+        self.assertEqual(miss["summary"], "No match in the 1 text file searched.")
+        self.assertNotIn("archive", json.dumps(miss))
+
+    @patch("diditsearch.explain._PROBE_SECONDS", 3)
+    def test_outside_path_requires_workspace_text_hit(self):
+        self.put("docs/read.py", "other")
+        self.put("pkg/.git/HEAD", "ref: refs/heads/main")
+        self.put(".ignore", "pkg/skip.py\n")
+        for name in ("pkg/skip.py", ".cache/file.py", "other.txt", "pkg/.git/data.py"):
+            self.put(name)
+        self.put("data.py", "needle\0")
+        self.check("no_match", 1, "report_scoped_miss", "docs", "*.py")
+        self.put("archive/HEAD", "ref: refs/heads/main")
+        for name in ("config", "objects/obj", "refs/ref", "secret.py"):
+            self.put("archive/" + name)
+        self.check("no_match", 1, "report_scoped_miss", "docs", "*.py")
+        self.put("pkg/lib.py", "Needle")
+        self.check("no_match", 1, "report_scoped_miss", "docs", "*.py")
+        self.check("no_match", 1, "review_path", "docs", "*.py", ignore_case=True)
+
+    @unittest.skipIf(os.name == "nt", "Requires a colon in a directory name")
+    @patch("diditsearch.explain._PROBE_SECONDS", 3)
+    def test_outside_path_withholds_unsafe_folder(self):
+        self.put("docs/read", "other")
+        self.put("unsafe:name/src")
+        self.put(r"pkg/unsafe\name")
+        miss = self.check("no_match", 1, "report_scoped_miss", "docs")
+        self.assertNotIn("unsafe", json.dumps(miss))
+
+    @patch("diditsearch.explain._PROBE_SECONDS", 3)
+    def test_glob_probe_reuses_listing_larger_than_output_budget(self):
+        self.put("one.kt", "other")
+        for i in range(1100):
+            self.put("x" * 115 + str(i) + ".java")
+        self.check("no_match", 1, "review_glob", glob="*.kt")
+
+    def test_optional_limits_preserve_scoped_miss(self):
+        self.put("docs/read.py", "other")
+        self.put("docs/data.txt")
+        self.put("pkg/file.py")
+        with patch("diditsearch.explain._PROBE_SECONDS", 0):
+            miss = self.check("no_match", 1, "report_scoped_miss", "docs", "*.py")
+        self.assertIn("Check without the glob incomplete.", miss["summary"])
+        self.assertIn("Check outside this path incomplete.", miss["summary"])
+
     def test_glob_hint_checks_only_visible_text_in_same_directory(self):
         self.put("src/main.cpp", "other")
         self.put("src/.hidden.c")
@@ -509,6 +675,22 @@ class AgentTests(unittest.TestCase):
                 self.assertNotIn("private", json.dumps(result))
                 self.assertIn("different spacing", result["summary"])
                 self.assertIn("different spacing", explain(query, file)["detail"])
+
+    @patch("diditsearch.explain._PROBE_SECONDS", 3)
+    def test_scoped_hint_order(self):
+        query = "searchParallel"
+        self.put("outside.py", query)
+        self.put("src/main.py", "SEARCHPARALLEL search_parallel")
+        self.put("src/helper.js", query)
+        with patch("diditsearch.explain._hit_outside_path") as outside:
+            self.check("no_match", 1, "retry_ignore_case", "src", "*.py", query)
+            self.put("src/main.py", "search_parallel")
+            self.check("no_match", 1, "review_glob", "src", "*.py", query)
+            self.put("src/helper.js", "other")
+            self.check("no_match", 1, "review_variant", "src", "*.py", query)
+            outside.assert_not_called()
+        self.put("src/main.py", "other")
+        self.check("no_match", 1, "review_path", "src", "*.py", query)
 
     def test_variant_scope_and_existing_advice(self):
         self.put("src/main.py", "other")
@@ -978,6 +1160,7 @@ class AgentTests(unittest.TestCase):
         self.put("pkg/.gitignore", "src/\n")
         self.check("partial", 0, "review_exclusions", "pkg/src")
 
+    @patch("diditsearch.explain._PROBE_SECONDS", 3)
     def test_directory_search_preserves_workspace_negations(self):
         self.put(".ignore", "!src/.hit\n!src/caller.py\n")
         self.put("src/.hit", "hidden target")
@@ -988,7 +1171,9 @@ class AgentTests(unittest.TestCase):
             for glob in (None, "!*.txt"):
                 result = self.check("matched", 2, "report_match", "src", glob, pattern=literal)
                 self.assertEqual(result["matching_paths"], ["src/" + name])
-        self.check("no_match", 2, "report_scoped_miss", "src", pattern="decoy")
+        miss = self.check("no_match", 2, "review_path", "src", pattern="decoy")
+        self.assertEqual(miss["matching_paths"], [])
+        self.assertEqual(miss["next_step"]["path"], "other/caller.py")
         result = self.check("no_match", 1, "report_scoped_miss", "src", "!*.py")
         self.assertEqual(result["matching_paths"], [])
 
@@ -1393,6 +1578,7 @@ class AgentTests(unittest.TestCase):
         self.assertIn("encoding could not be checked", result["summary"])
         self.assertEqual(result["next_step"], {"action": "narrow_scope"})
 
+    @patch("diditsearch.explain._PROBE_SECONDS", 3)
     def test_encoding_check_joins_outer_groups_after_inventory(self):
         self.outer_scope()
         for i in range(20):
@@ -1408,7 +1594,11 @@ class AgentTests(unittest.TestCase):
             result = diagnose_search(self.root, "é", "inner")
         self.assertTrue(result["coverage_complete"])
         first_probe = next(i for i, args in enumerate(calls) if "--ignore-case" in args)
-        self.assertTrue(all("--quiet" in args and "--ignore-case" in args for args in calls[first_probe:]))
+        # Only the streaming workspace search follows the quiet case probes.
+        self.assertIn("--files-with-matches", calls[-1])
+        self.assertIn("!/inner", calls[-1])
+        self.assertGreater(len(calls) - 1, first_probe)
+        self.assertTrue(all("--quiet" in args and "--ignore-case" in args for args in calls[first_probe:-1]))
         exact = calls[:first_probe]
         self.assertGreater(sum("--fixed-strings" in args for args in exact), 1)
         self.assertEqual([args for args in exact if "--invert-match" in args], [exact[-1]])
@@ -1709,6 +1899,9 @@ class AgentTests(unittest.TestCase):
             _winapi.CreateJunction(str(outside), str(link))
         else:
             link.symlink_to(outside, target_is_directory=True)
+        doc = self.put("docs/file", "other")
+        self.check("no_match", 1, "report_scoped_miss", "docs")
+        doc.unlink()
         for root, path in [(self.root, "link/secret"), (self.root, "link"), (link, ".")]:
             with self.assertRaises(ValueError):
                 diagnose_search(root, "needle", path)

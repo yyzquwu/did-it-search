@@ -10,6 +10,7 @@ import sys
 import time
 from contextlib import ExitStack
 from contextvars import ContextVar
+from functools import partial
 from heapq import nsmallest
 from itertools import chain, groupby, islice
 from pathlib import Path
@@ -21,7 +22,9 @@ from typing import Literal, TypedDict
 _cancel_search = ContextVar[Event | None]("cancel_search", default=None)
 _OUTPUT_LIMIT = 4 * 1024 * 1024
 _PROCESS_LIMIT = 64
-_PROBE_SECONDS = 0.25
+# Starting a process takes several times longer on Windows.
+_PROBE_SECONDS = 0.5 if os.name == "nt" else 0.25
+_CANDIDATE_LIMIT = 8
 _ARG_LIMIT = 24_000
 _GLOB_LIMIT = 1024 * 1024
 _METADATA = ("--iglob" if os.name == "nt" else "--glob", "!**/.git")
@@ -64,6 +67,8 @@ class _Matches:
     def __init__(self):
         self.case_hit = False
         self.glob_hit = False
+        self.glob_incomplete = False
+        self.probe_path = None
         self.variant = None
         self.ignore_parse_error = False
         self.ripgrep_error = None
@@ -89,6 +94,10 @@ class _UnsupportedRipgrep(_Incomplete):
 
 class _Limit(_Incomplete):
     """Fixed, path-free budget messages safe for the agent reply."""
+
+
+class _TimeLimit(_Limit):
+    pass
 
 
 class _ConfigUnavailable(Exception):
@@ -194,7 +203,7 @@ class _Ripgrep:
             raise _Limit("Search cancelled.")
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
-            raise _Limit("Search exceeded its time limit.")
+            raise _TimeLimit("Search exceeded its time limit.")
         return remaining
 
     def _long_listing(self, cwd, args):
@@ -214,7 +223,7 @@ class _Ripgrep:
                     out.write(f"--glob={glob}\n")
             return self.run(cwd, *flags, config=config)
 
-    def run(self, cwd, *args, config=None):
+    def run(self, cwd, *args, config=None, candidate=None):
         self.remaining()
         if not self.runs:
             raise _Limit("Search exceeded its ripgrep process limit.")
@@ -231,7 +240,8 @@ class _Ripgrep:
             command = tuple(arg for arg in command if arg != "--no-config")
             env = dict(os.environ, RIPGREP_CONFIG_PATH=str(config))
         self.runs -= 1
-        budget = self.left
+        # Reserve output for verification while the candidate reader is live.
+        budget = self.left if candidate is None else self.left // 2
         out, err = bytearray(), bytearray()
         with subprocess.Popen((*command, *args), cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
@@ -250,36 +260,63 @@ class _Ripgrep:
             def read(pipe, dst, limit):
                 try:
                     with pipe:
-                        dst.extend(pipe.read(limit + 1))
+                        if candidate is None or dst is err:
+                            dst.extend(pipe.read(limit + 1))
+                        else:
+                            for _ in range(_CANDIDATE_LIMIT):
+                                line = pipe.readline(limit + 1 - len(dst))
+                                dst.extend(line)
+                                if not line.endswith(b"\n"):
+                                    break
+                                finished.put(line[:-1])
                 except BaseException as exc:
                     finished.put(exc)
                 else:
                     finished.put(None)
 
+            readers = []
+            self.left -= budget
             try:
                 # Readers own their pipes. If tree cleanup fails, closing a
                 # busy buffered stream in Popen.__exit__ would block again.
                 stdout, stderr = proc.stdout, proc.stderr
                 proc.stdout = proc.stderr = None
-                Thread(target=read, args=(stdout, out, self.left), daemon=True).start()
-                Thread(target=read, args=(stderr, err, min(8192, self.left)), daemon=True).start()
+                for args in ((stdout, out, budget), (stderr, err, min(8192, budget))):
+                    reader = Thread(target=read, args=args, daemon=True)
+                    reader.start()
+                    readers.append(reader)
                 # React to either pipe without waiting for the other to close.
-                for _ in range(2):
-                    error = wait(finished.get)
-                    if error is not None:
-                        raise error
-                    if len(out) + len(err) > self.left or len(err) > 8192:
+                pending = 2
+                seen = 0
+                while pending:
+                    item = wait(finished.get)
+                    if isinstance(item, bytes):
+                        seen += 1
+                        if candidate(item) or seen == _CANDIDATE_LIMIT:
+                            break
+                        continue
+                    if item is not None:
+                        raise item
+                    pending -= 1
+                    if len(out) + len(err) > budget or len(err) > 8192:
                         break
                 else:
                     wait(proc.wait)
             finally:
-                if proc.poll() is None:
-                    if os.name == "nt":
-                        from .runner import _kill_windows_tree
-                        _kill_windows_tree(proc)
-                    proc.kill()
-            self.left -= len(out) + len(err)
-            if self.left < 0 or len(err) > 8192:
+                try:
+                    if proc.poll() is None:
+                        if os.name == "nt":
+                            from .runner import _kill_windows_tree
+                            _kill_windows_tree(proc)
+                        proc.kill()
+                finally:
+                    # Early stops can leave both readers draining. A wrapper's
+                    # child may hold a pipe open, so never wait indefinitely.
+                    for reader in readers:
+                        reader.join(timeout=0.05)
+                    if not any(reader.is_alive() for reader in readers):
+                        self.left = max(0, self.left + budget - len(out) - len(err))
+            if len(out) + len(err) > budget or len(err) > 8192:
                 raise _OutputLimit(out, budget)
             return proc.returncode, out, err
 
@@ -811,32 +848,98 @@ def _variant_location(rg, base, batches, regex):
 def _hit_without_glob(rg, root, outer, target, eligible, literal, limit, listing):
     # Bound path decoding and sorting between deadline checks.
     rg.left = min(rg.left, 128 * 1024)
-    # The original ignore-aware walk included hidden names. Reuse it only
-    # when --hidden made no difference, including on the way to the target.
+    # Reuse the ignore-aware listing in bounded chunks. A hidden name
+    # might be explicitly re-included, so only a normal walk can rule it out.
     if listing is not None:
-        for path in listing | (_parents(root, listing) - {root}):
-            rg.remaining()
-            if _hidden(path):
-                listing = None
-                break
-    visible = listing
-    if visible is None:
-        visible, incomplete = _workspace_paths(rg, root, outer, target, False)
-        if incomplete:
+        hidden = set()
+        names = iter(listing)
+        while chunk := list(islice(names, 1024)):
+            visible = set()
+            for path in chunk:
+                rg.remaining()
+                if path in eligible:
+                    continue
+                parent = path
+                while parent != root and not _hidden(parent):
+                    parent = parent.parent
+                if parent == root:
+                    visible.add(path)
+                else:
+                    hidden.add(path)
+            if _first_hit(rg, target, visible, literal, limit):
+                return True
+        if not hidden:
             return False
+    visible, incomplete = _workspace_paths(rg, root, outer, target, False)
+    if incomplete:
+        raise _Incomplete("Incomplete glob check.")
+    if listing is not None:
+        visible.intersection_update(hidden)
     visible.difference_update(eligible)
     if outer is not None:
         visible = _restricted(rg, outer, target, visible, "--hidden", "--no-ignore-vcs")
-    for batch in _batches(visible, target, limit):
-        paths, _, clean = _classify(rg, target, batch, False)
-        if not clean:
-            return False
+    return _first_hit(rg, target, visible, literal, limit)
+
+
+def _first_hit(rg, base, files, literal, limit):
+    for batch in _batches(files, base, limit):
+        paths, _, clean = _classify(rg, base, batch, False)
+        if not clean or rg.scan_incomplete:
+            raise _Incomplete("Incomplete binary check.")
         if paths:
-            code, _, err = _run_scan(rg, target, ("--quiet", *literal), paths, False)
+            code, _, err = _run_scan(rg, base, ("--quiet", *literal), paths, False)
             rg.remaining()
-            if err or code != 1:
-                return code == 0 and not err
+            if err or code not in (0, 1):
+                raise _Incomplete("Incomplete literal check.")
+            if code == 0:
+                return True
     return False
+
+
+def _hit_outside_path(rg, workspace, target, glob, literal, limit, safe_path):
+    rg.remaining()
+    if workspace != workspace.parent:
+        rg.metadata.setdefault(str(workspace.parent), False)
+    rg.left = min(rg.left, 128 * 1024)
+    flags = ("--glob", glob) if glob else ()
+    # Unlike a positive --glob, a filename type still honors ignores.
+    if glob and not glob.startswith(("!", "#")):
+        flags = ("--type-add", "probe:" + glob, "--type", "probe")
+    exclude = "!/" + "/".join(map(_literal_glob, target.relative_to(workspace).parts))
+    found = None
+
+    def verify(raw):
+        nonlocal found
+        # rg flushes newline records immediately but buffers NULs. A filename
+        # can contain newlines, so verify even the literal on the exact path.
+        rel = Path(os.fsdecode(raw))
+        if rel.anchor or ".." in rel.parts or not rel.name or not safe_path(rel.as_posix()):
+            return False
+        path = workspace / rel
+        try:
+            if path.is_relative_to(target) or _path(path) != path or not path.is_file():
+                return False
+        except (OSError, ValueError):
+            return False
+        if rg.in_metadata(str(path.parent)):
+            return False
+        if path not in _files(rg, workspace, "--no-require-git", *flags, *_prune(rel.parts)):
+            return False
+        # An explicit retry applies its glob separately and can start at a nested checkout.
+        if path not in _selected(rg, path, False, glob, workspace):
+            return False
+        root = _walk_root(path.parent, workspace)
+        if root != workspace and path not in _workspace_walk(rg, root, path, True):
+            return False
+        if not _first_hit(rg, path.parent, {path}, literal, limit):
+            return False
+        found = rel.as_posix()
+        return True
+
+    cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+    rg.run(workspace, "--no-require-git", f"--threads={min(4, cpus or 1)}", "--line-buffered", "--files-with-matches",
+           "--no-mmap", *literal, *flags, "--glob", exclude, *_METADATA, "--", ".", candidate=verify)
+    return found
 
 
 def _inventory(rg, target, suffix, known, *, hidden=False):
@@ -990,7 +1093,7 @@ def explain(pattern, path=".", glob=None, *, timeout=5.0) -> ExplainReport:
     match and search count are known. Optional rule attribution does not affect it.
 
     One deadline covers all phases, with a shared 4 MiB ripgrep output budget and
-    at most 64 serial process invocations. Coverage describes the files observed
+    at most 64 process invocations. Coverage describes the files observed
     during the search, which can change while the search is running.
     """
     return _explain(pattern, path, glob, timeout=timeout, executable=_rg_path())
@@ -1058,7 +1161,7 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                 eligible &= scope
             else:
                 if explicit:
-                    if outer is None and len(eligible) <= 1024:
+                    if outer is None:
                         listing = eligible
                     eligible, pending = _positive_files(rg, target, eligible, glob)
                 scope |= eligible
@@ -1309,7 +1412,12 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
             _attribute(rg, root, base, examples)
         except (_Incomplete, OSError):
             pass  # Optional provenance can run out of time after exclusions are accounted for.
+    if (matches is not None and workspace is not None and target != workspace and not matched and not extra_detail
+            and not (glob and ("/" in glob or "\\" in glob))):
+        # Defer the walk until the agent has checked for higher priority hints.
+        matches.probe_path = partial(_hit_outside_path, rg, workspace, target, glob, literal, limit)
     if not selected:
+        rg.deadline = min(rg.deadline, time.monotonic() + _PROBE_SECONDS)
         detail = "No files were selected by the requested scope." + _skip_note(ignored, hidden, binary)
         return _result("no_files", detail + extra_detail, 0, skipped_paths=examples, coverage_complete=not extra_detail)
 
@@ -1333,11 +1441,10 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
             extra_detail = " " + encoding_note
             if matches is not None:
                 matches.encoding_note = encoding_note
-    # Preserve explicit directory restrictions and exclusions. Try the
-    # original scope first and share one deadline across all optional checks.
+    # Try the original scope first and share one deadline across optional checks.
     probe_glob = (matches is not None and directory and searched and explicit
                   and "/" not in glob and "\\" not in glob and glob != "*")
-    if probe_batches and not matched and not extra_detail:
+    if (probe_batches or matches is not None) and not matched and not extra_detail:
         rg.deadline = min(rg.deadline, time.monotonic() + _PROBE_SECONDS)
         try:
             case_failed = False
@@ -1354,18 +1461,20 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                     break
             if probe_glob and not matches.case_hit:
                 matches.glob_hit = _hit_without_glob(rg, root, outer, target, eligible, literal, limit, listing)
+            probe_glob = False
             if matches is None or not (case_failed or matches.case_hit or matches.glob_hit
                                        or matches.ignore_parse_error):
                 rg.remaining()
                 regex = _variant_regex(pattern)
-                if regex and (location := _variant_location(rg, base, probe_batches, regex)):
+                if probe_batches and regex and (location := _variant_location(rg, base, probe_batches, regex)):
                     rg.remaining()
                     if matches is None:
                         detail += " Text found with different spacing, quotes, name style or capitalization."
                     else:
                         matches.variant = location
         except (_Incomplete, _ConfigUnavailable, OSError, ValueError):
-            pass
+            if probe_glob:
+                matches.glob_incomplete = True
     status = "matched" if matched else "partial" if ignored or binary or encoding_note else "no_match"
     return _result(status, detail + _skip_note(ignored, hidden, binary) + extra_detail, searched,
                    skipped_paths=examples, coverage_complete=not extra_detail)

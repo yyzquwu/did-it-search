@@ -14,8 +14,8 @@ _PATHS = {"type": "array", "maxItems": 3, "items": {"type": "string"}}
 _MATCHING_FILES = ("matching_files counts distinct matching file paths. Hard links count separately. "
                    "Treat the count as a lower bound when coverage_complete is false.")
 _REVIEW_IGNORE_RULES = (
-    "review_ignore_rules means a malformed ignore rule interrupted the search, possibly in a folder "
-    "the glob does not select. Ask before reviewing the rule, or search a narrower path that avoids it."
+    "Ask before reviewing the rule flagged by review_ignore_rules (a malformed rule, possibly in a "
+    "folder the glob does not select), or search a narrower path that avoids it."
 )
 _TOOLS = {
     "diagnose_search": (
@@ -45,12 +45,12 @@ _TOOLS = {
          "skipped_paths_withheld": {"type": "boolean", "const": True,
                                     "description": "Present when the output filter withheld a skipped example."},
          "next_step": {"type": "object", "required": ["action"],
-                       "description": _REVIEW_IGNORE_RULES + " For retry_ignore_case, repeat the same pattern, "
-                                      "path and glob with ignore_case: true. After a miss, the tool can spend "
-                                      "up to 250 ms total checking other capitalization and visible text files "
-                                      "in the same folder without the filename glob, but review_glob still "
-                                      "requires approval. Checks can time out without a hint. "
-                                      "For review_variant, inspect path at line (one-based) for a possible variant."}},
+                       "description": _REVIEW_IGNORE_RULES + " For retry_ignore_case, repeat with ignore_case: true. "
+                                      "For review_glob, ask before dropping the glob. "
+                                      "For review_variant, inspect path at line (one-based) for a possible variant. "
+                                      "For review_path, ask before retrying the same literal and glob in the "
+                                      "suggested file. The summary can flag an unfinished glob check or a "
+                                      "timed-out path check. A missing hint tells you nothing about other files."}},
     ),
 }
 
