@@ -95,10 +95,14 @@ async def _serve(root):
         # The request can end immediately on cancellation. Only the worker
         # releases the lock, after the child and temporary files are gone.
         await lock.acquire()
-        stop = Event()
-        _cancel_search.set(stop)
-        worker = asyncio.create_task(asyncio.to_thread(_call, name, arguments, root))
-        worker.add_done_callback(finished)
+        try:
+            stop = Event()
+            _cancel_search.set(stop)
+            worker = asyncio.create_task(asyncio.to_thread(_call, name, arguments, root))
+            worker.add_done_callback(finished)
+        except BaseException:
+            lock.release()
+            raise
         try:
             result = await asyncio.shield(worker)
         except asyncio.CancelledError:

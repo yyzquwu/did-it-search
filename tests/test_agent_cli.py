@@ -134,6 +134,38 @@ class AgentCliTests(unittest.TestCase):
                 self.assertEqual(hit.structuredContent["status"], "missing_path")
 
     @unittest.skipUnless(find_spec("mcp"), "Install the mcp extra to test stdio")
+    def test_mcp_worker_creation_failure(self):
+        asyncio.run(asyncio.wait_for(self.retry_search(), timeout=60))
+
+    async def retry_search(self):
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+
+        script = """
+import asyncio, sys
+from unittest.mock import Mock
+from diditsearch import agent_cli
+
+def fail_once(coro):
+    agent_cli.asyncio = asyncio
+    coro.close()
+    raise MemoryError("worker creation failed")
+
+agent_cli.asyncio = Mock(wraps=asyncio, create_task=fail_once)
+sys.exit(agent_cli.main())
+"""
+        params = StdioServerParameters(command=sys.executable, args=["-c", script, *self.scope, "--mcp"])
+        async with stdio_client(params) as streams:
+            async with ClientSession(*streams) as client:
+                await client.initialize()
+                error = await client.call_tool(TOOL, ARGS)
+                self.assertTrue(error.isError)
+                self.assertIn("worker creation failed", error.content[0].text)
+                reply = await client.call_tool(TOOL, ARGS)
+                self.assertFalse(reply.isError, reply.content)
+                self.assertEqual(reply.structuredContent["status"], "partial")
+
+    @unittest.skipUnless(find_spec("mcp"), "Install the mcp extra to test stdio")
     def test_mcp_cancellation(self):
         asyncio.run(asyncio.wait_for(self.cancel_search(), timeout=90))
 
