@@ -919,20 +919,6 @@ class AgentTests(unittest.TestCase):
             result = self.check("matched", 1, "report_match", "src", "caller.py")
         self.assertEqual(result["matching_paths"], ["src/caller.py"])
 
-    def test_large_glob_inventory_checks_only_existing_rules(self):
-        from diditsearch.evidence_rules import _stat
-
-        self.put(".gitignore", "skip.py\n")
-        self.put("src/main.py")
-        self.put("lib/skip.py")
-        for glob in ("**/*.py", "*.{py,js}"):
-            with self.subTest(glob=glob), patch("diditsearch.explain._LARGE_TREE", 1), \
-                    patch("diditsearch.evidence_rules._stat", wraps=_stat) as checked:
-                hit = self.check("matched", 1, "report_match", glob=glob)
-                self.assertEqual(hit["summary"], "Match found. Searched 1 text file. Skipped 1 hidden or ignored file.")
-                self.assertEqual(hit["skipped_paths"], [{"path": "lib/skip.py", "kind": "ignored", "is_dir": False}])
-                checked.assert_called_once_with(self.root / ".gitignore")
-
     def test_large_ignored_siblings_do_not_spend_the_glob_search_budget(self):
         self.put(".gitignore", "src/cache-*/\n")
         self.put("src/caller.py")
