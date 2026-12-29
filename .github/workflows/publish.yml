@@ -203,7 +203,7 @@ jobs:
                   error = " ".join(result.stderr.split())
                   # A server that is behind may not list the version, or not even the project.
                   if not re.search(r"(there is no version of|did-it-search was not found in the package registry"
-                                   r" and you require) " + re.escape(spec) + r"(?=\s|$)", error):
+                                   r" and you require) " + re.escape(spec) + r"(?=[\s,]|$)", error):
                       raise SystemExit(f"uvx failed for {spec}: {result.stderr}")
                   print(f"Waiting for uvx to resolve {spec}")
                   sleep(min(5, max(0, deadline - monotonic())))
