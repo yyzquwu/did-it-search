@@ -276,7 +276,7 @@ class AgentTests(unittest.TestCase):
         self.assertNotIn(b"archive", b"".join(configs))
 
     def test_large_stats_stop_after_first_matching_line(self):
-        self.large_files("needle\n" * 20).write_bytes(b"needle" * 200_000)
+        self.large_files("needle\n" * 20)
         self.put("asset", "\0" * 100_000 + "\n\0")
         counts = []
         run = _Ripgrep.run
@@ -292,22 +292,6 @@ class AgentTests(unittest.TestCase):
         with patch.object(_Ripgrep, "run", observe):
             self.check("matched", 512, "report_match")
         self.assertEqual(counts, [1, 512])
-
-    def test_stats_leave_the_full_name_budget_available(self):
-        self.put("a")
-        run = _Ripgrep.run
-
-        def exact_budget(rg, cwd, *args, **kwargs):
-            if "--max-count" in args:
-                rg.left = len(b"./a\0")
-                result = run(rg, cwd, *args, **kwargs)
-                self.assertEqual(rg.left, 0)
-                rg.left = 1000
-                return result
-            return run(rg, cwd, *args, **kwargs)
-
-        with patch.object(_Ripgrep, "run", exact_budget):
-            self.check("matched", 1, "report_match")
 
     def test_argv_scans_require_a_full_count(self):
         self.put("a", "")
@@ -780,7 +764,7 @@ class AgentTests(unittest.TestCase):
             if local:
                 self.put("src/.gitignore", "blocked/\n")
             # Allow both scan statistics blocks, then cut off the inventory.
-            with patch("diditsearch.explain._OUTPUT_LIMIT", 180):
+            with patch("diditsearch.explain._OUTPUT_LIMIT", 500):
                 result = self.check("matched", 1, "report_match", "src", "*.py", complete=False)
             self.assertEqual(result["matching_paths"], ["src/a.py"])
 
@@ -823,7 +807,7 @@ class AgentTests(unittest.TestCase):
         for i in range(12):
             self.put(f"{path}/f{i}.py", "other" if i else "needle")
         self.put(f"{path}/README.md")
-        with patch("diditsearch.explain._OUTPUT_LIMIT", 1650):
+        with patch("diditsearch.explain._OUTPUT_LIMIT", 2000):
             result = self.check("matched", 12, "report_match", path, "*.py")
         self.assertEqual(result["matching_paths"], [f"{path}/f0.py"])
 
@@ -849,7 +833,7 @@ class AgentTests(unittest.TestCase):
         self.put("src/caller.py")
         for i in range(24):
             self.put(f"src/cache-generated-directory-with-a-long-name-{i:02}/caller.py", "decoy")
-        with patch("diditsearch.explain._ARG_LIMIT", 1200), patch("diditsearch.explain._OUTPUT_LIMIT", 180):
+        with patch("diditsearch.explain._ARG_LIMIT", 1200), patch("diditsearch.explain._OUTPUT_LIMIT", 500):
             result = self.check("matched", 1, "report_match", "src", "caller.py", complete=False)
         self.assertEqual(result["matching_paths"], ["src/caller.py"])
 

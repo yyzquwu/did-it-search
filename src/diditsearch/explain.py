@@ -25,9 +25,7 @@ _IGNORE_MARKERS = (".rgignore", ".ignore", ".gitignore", ".git")
 _CONTROL_NAMES = set(map(Path, _IGNORE_MARKERS))
 _IS_RESERVED = getattr(os.path, "isreserved", lambda name: Path(name).is_reserved())
 _LIST = ("--files", "--null")
-_SCAN = ("--null", "--max-depth", "0")
-_STATS_LIMIT = 256
-_FILE_COUNT = re.compile(rb"(?m)^(\d+) files searched\r?$")
+_SCAN = ("--no-mmap", "--null", "--max-depth", "0")
 _EXAMPLE_LIMIT = 3
 _NESTED_LIMIT = 256
 # Amortize temporary config files and a local inventory over many paths.
@@ -130,7 +128,6 @@ class _Ripgrep:
         self.left = _OUTPUT_LIMIT
         self.runs = _PROCESS_LIMIT
         self.scan_incomplete = False
-        self.large_input = False
         if not executable:
             raise ValueError("ripgrep (rg) must be available on PATH.")
         self.command = (os.path.abspath(executable), "--no-config", "--no-follow", "--threads=1")
@@ -198,8 +195,6 @@ class _Ripgrep:
             env = dict(os.environ, RIPGREP_CONFIG_PATH=str(config))
         self.runs -= 1
         budget = self.left
-        allowance = _STATS_LIMIT if args[:len(_SCAN)] == _SCAN else 0
-        read_limit = budget + allowance
         out, err = bytearray(), bytearray()
         with subprocess.Popen((*command, *args), cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
@@ -228,14 +223,14 @@ class _Ripgrep:
                 # busy buffered stream in Popen.__exit__ would block again.
                 stdout, stderr = proc.stdout, proc.stderr
                 proc.stdout = proc.stderr = None
-                Thread(target=read, args=(stdout, out, read_limit), daemon=True).start()
+                Thread(target=read, args=(stdout, out, self.left), daemon=True).start()
                 Thread(target=read, args=(stderr, err, min(8192, self.left)), daemon=True).start()
                 # React to either pipe without waiting for the other to close.
                 for _ in range(2):
                     error = wait(finished.get)
                     if error is not None:
                         raise error
-                    if len(out) + len(err) > read_limit or len(err) > min(8192, budget):
+                    if len(out) + len(err) > self.left or len(err) > 8192:
                         break
                 else:
                     wait(proc.wait)
@@ -245,15 +240,8 @@ class _Ripgrep:
                         from .runner import _kill_windows_tree
                         _kill_windows_tree(proc)
                     proc.kill()
-            # Only discount a bounded stats suffix after the last complete
-            # name. A cutoff still uses the original budget for confirmed hits.
-            if allowance:
-                start = out.rfind(b"\0") + 1
-                if len(out) - start <= allowance and _FILE_COUNT.search(out[start:]):
-                    self.left += len(out) - start
             self.left -= len(out) + len(err)
             if self.left < 0 or len(err) > 8192:
-                self.left = 0
                 raise _OutputLimit(out, budget)
             return proc.returncode, out, err
 
@@ -594,10 +582,7 @@ def _scan_files(rg, base, flags, paths, use_config):
     # Explicit directories are skipped at depth zero. The stats suffix
     # follows the last NUL, so even a filename containing newlines is safe.
     names, _, stats = out.rpartition(b"\0")
-    count = _FILE_COUNT.search(stats)
-    if flags[0] == "--text":
-        size = re.search(rb"(?m)^(\d+) bytes searched\r?$", stats)
-        rg.large_input = size is not None and int(size[1]) >= 1024 * 1024
+    count = re.search(rb"(?m)^(\d+) files searched\r?$", stats)
     clean = code in (0, 1) and not err
     full = count is not None and int(count[1]) == len(paths)
     rg.scan_incomplete |= not clean or not full
@@ -609,19 +594,11 @@ def _scan_files(rg, base, flags, paths, use_config):
 def _classify(rg, base, batch, use_config):
     # Print only binary names in large batches. On read errors require
     # positive evidence of text before accepting any matches.
-    # Map long lines instead of buffering them. Only classification can run
-    # in parallel: literal output order matters when the name budget runs out.
-    options = ("--text", "--mmap")
-    # Stats count every occurrence. Consume through end of line as raw bytes.
-    # For parallel batches, stop at the first NUL instead. This is faster on
-    # zero padding, but costs more on a single long line with a late NUL.
+    # With --stats, consume the rest of the line once even on invalid UTF-8.
     nul = r"(?-u)\x00.*"
-    if len(batch) >= 8:
-        options += ("--threads=8",)
-        nul = r"(?-u)^[^\x00]*\x00"
     clean = True
     if use_config:
-        flags = (*options, "--files-with-matches", "-e", nul)
+        flags = ("--text", "--files-with-matches", "-e", nul)
         out, clean, full = _scan_files(rg, base, flags, batch, use_config)
         if clean and full:
             excluded = _names(out)
@@ -631,7 +608,7 @@ def _classify(rg, base, batch, use_config):
                 raise _Incomplete("Unexpected binary file names.")
             return paths, excluded, True
 
-    flags = (*options, "--files-without-match", "-e", nul)
+    flags = ("--text", "--files-without-match", "-e", nul)
     out, verified, full = _scan_files(rg, base, flags, batch, use_config)
     text = _names(out)
     paths = [name for name in batch if Path(name) in text]
@@ -869,14 +846,7 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         multiline = ("--multiline",) if "\n" in pattern else ()
         case_flag = "--ignore-case" if ignore_case else "--case-sensitive"
         literal = ("--fixed-strings", case_flag, *multiline, "-e", pattern)
-        # Count once per matching line on large inputs. The byte prefix can
-        # cross invalid UTF-8 without changing Unicode case folding in the literal.
-        escaped = re.sub(r"([\\.^$|?*+(){}\[\]])", r"\\\1", pattern)
-        anchored = (case_flag, "-e", r"(?-u:^.*?)" + escaped)
-        if multiline or _arg_size(anchored) > _arg_size(literal):
-            anchored = literal
-        search = ("--no-mmap", "--files-with-matches")
-        limit = _ARG_LIMIT - _arg_size((*rg.command, *_SCAN, *search, *literal, "--")) - 128
+        limit = _ARG_LIMIT - _arg_size((*rg.command, *_SCAN, "--files-with-matches", *literal, "--")) - 128
 
         filter_reason = None
         used_fallback = False
@@ -923,8 +893,7 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                 record_binary(excluded)
             clean = classified
             if paths:
-                query = anchored if rg.large_input else literal
-                flags = (*search, *query)
+                flags = ("--files-with-matches", *literal)
                 try:
                     out, ok, full = _scan_files(rg, base, flags, paths, config)
                 except _OutputLimit as exc:
