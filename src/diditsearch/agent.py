@@ -4,7 +4,7 @@ import os
 import re
 from pathlib import PurePath
 
-from .explain import _explain, _Incomplete, _INVALID_UTF8, _Matches, _path, _rg_path
+from .explain import _explain, _Incomplete, _INVALID_UTF8, _Matches, _path, _rg_path, _TimeLimit
 
 
 def _relative(name):
@@ -166,13 +166,14 @@ def diagnose_search(root, pattern, path=".", glob=None, *, timeout=5.0, ignore_c
         if matches.probe_path:
             try:
                 folder = matches.probe_path()
-            except (_Incomplete, OSError, ValueError):
+            except _TimeLimit:
                 summary += " Check outside this path incomplete."
+            except (_Incomplete, OSError, ValueError):
+                pass
             else:
                 if folder is not None:
                     name = folder.as_posix()
-                    # A directory glob changes meaning if rebased on the matching folder.
-                    if len(name) > 1024 or "\\" in name or not _relative(name) or glob and "/" in glob:
+                    if len(name) > 1024 or "\\" in name or not _relative(name):
                         name = "."
                     summary += " Match found outside this path."
                     result["next_step"] = dict(action="review_path", path=name, glob=glob, requires_approval=True)

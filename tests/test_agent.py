@@ -3,6 +3,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import unittest
 from contextlib import chdir
 from pathlib import Path
@@ -11,7 +12,7 @@ from unittest.mock import patch
 
 from diditsearch.agent import diagnose_search
 from diditsearch.explain import (
-    _explain, _git_head, _prune, _REJECT_CONFIG, _REJECT_REQUIRE_GIT, _Ripgrep, explain,
+    _explain, _git_head, _OutputLimit, _prune, _REJECT_CONFIG, _REJECT_REQUIRE_GIT, _Ripgrep, explain,
 )
 
 
@@ -395,6 +396,33 @@ class AgentTests(unittest.TestCase):
         hit = self.check("matched", 1, "report_match", pattern=r"actual\s+text")
         self.assertNotIn("literal", hit["summary"])
 
+    def test_slash_glob_skips_workspace_probe(self):
+        self.put("docs/lib/example.py", "other")
+        self.put("lib/example.py")
+        with patch.object(_Ripgrep, "run", autospec=True, side_effect=_Ripgrep.run) as run:
+            miss = self.check("no_match", 1, "report_scoped_miss", "docs", "lib/*.py")
+        self.assertEqual(miss["summary"], "No match in the 1 text file searched.")
+        self.assertFalse(any("--line-buffered" in call.args for call in run.call_args_list))
+
+    def test_candidate_exception_charges_both_pipes_and_releases_reservation(self):
+        rg = _Ripgrep(time.monotonic() + 10, sys.executable)
+        rg.command = (sys.executable, "-c")
+        rg.left = 100
+
+        def fail(name):
+            rg.left -= 3  # Simulate output from a nested verification.
+            raise ValueError("verification failed")
+
+        script = "import os; os.write(2, b'error'); os.write(1, b'file\\n')"
+        with self.assertRaisesRegex(ValueError, "verification failed"):
+            rg.run(self.root, script, candidate=fail)
+        self.assertEqual(rg.left, 100 - 3 - 5 - 5)
+        rg.left = 1
+        with self.assertRaises(_OutputLimit):
+            rg.run(self.root, script)
+        self.assertEqual(rg.left, 0)
+
+    @patch("diditsearch.explain._PROBE_SECONDS", 3)
     def test_outside_path_preserves_scope_and_local_hints(self):
         self.put("docs/read.py", "other")
         self.put("packages/sub/main.py")
@@ -410,6 +438,7 @@ class AgentTests(unittest.TestCase):
         self.put("docs/read.py", "Needle")
         self.check("no_match", 1, "retry_ignore_case", "docs", "*.py")
 
+    @patch("diditsearch.explain._PROBE_SECONDS", 3)
     def test_outside_path_miss_needs_one_process_and_no_workspace_listing(self):
         self.put("docs/read", "other")
         self.put("pkg/source", "unrelated")
@@ -422,6 +451,7 @@ class AgentTests(unittest.TestCase):
         self.assertIn("--files-with-matches", args[-1])
         self.assertIn("!/docs", args[-1])
 
+    @patch("diditsearch.explain._PROBE_SECONDS", 3)
     def test_outside_path_stream_stops_on_verified_candidate(self):
         self.put("docs/read", "other")
         self.put("pkg/source")
@@ -449,6 +479,7 @@ class AgentTests(unittest.TestCase):
         self.assertIsNotNone(probes[0].returncode)
         self.assertNotEqual(probes[0].returncode, 0)
 
+    @patch("diditsearch.explain._PROBE_SECONDS", 3)
     def test_outside_path_candidate_limit(self):
         self.put("docs/read", "other")
         self.put("archive/HEAD", "ref: refs/heads/main")
@@ -456,9 +487,10 @@ class AgentTests(unittest.TestCase):
             self.put("archive/" + name)
         with patch("diditsearch.explain._CANDIDATE_LIMIT", 2):
             miss = self.check("no_match", 1, "report_scoped_miss", "docs")
-        self.assertIn("Check outside this path incomplete.", miss["summary"])
+        self.assertEqual(miss["summary"], "No match in the 1 text file searched.")
         self.assertNotIn("archive", json.dumps(miss))
 
+    @patch("diditsearch.explain._PROBE_SECONDS", 3)
     def test_outside_path_requires_workspace_text_hit(self):
         self.put("docs/read.py", "other")
         self.put("pkg/.git/HEAD", "ref: refs/heads/main")
@@ -476,6 +508,7 @@ class AgentTests(unittest.TestCase):
         self.check("no_match", 1, "review_path", "docs", "*.py", ignore_case=True)
 
     @unittest.skipIf(os.name == "nt", "Requires a colon in a directory name")
+    @patch("diditsearch.explain._PROBE_SECONDS", 3)
     def test_outside_path_withholds_unsafe_folder(self):
         self.put("docs/read", "other")
         self.put("unsafe:name/src")
@@ -483,6 +516,7 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(miss["next_step"]["path"], ".")
         self.assertNotIn("unsafe", json.dumps(miss))
 
+    @patch("diditsearch.explain._PROBE_SECONDS", 3)
     def test_glob_probe_reuses_listing_larger_than_output_budget(self):
         self.put("one.kt", "other")
         for i in range(1100):
@@ -965,6 +999,7 @@ class AgentTests(unittest.TestCase):
         self.put("pkg/.gitignore", "src/\n")
         self.check("partial", 0, "review_exclusions", "pkg/src")
 
+    @patch("diditsearch.explain._PROBE_SECONDS", 3)
     def test_directory_search_preserves_workspace_negations(self):
         self.put(".ignore", "!src/.hit\n!src/caller.py\n")
         self.put("src/.hit", "hidden target")
@@ -1382,6 +1417,7 @@ class AgentTests(unittest.TestCase):
         self.assertIn("encoding could not be checked", result["summary"])
         self.assertEqual(result["next_step"], {"action": "narrow_scope"})
 
+    @patch("diditsearch.explain._PROBE_SECONDS", 3)
     def test_encoding_check_joins_outer_groups_after_inventory(self):
         self.outer_scope()
         for i in range(20):

@@ -93,6 +93,10 @@ class _Limit(_Incomplete):
     """Fixed, path-free budget messages safe for the agent reply."""
 
 
+class _TimeLimit(_Limit):
+    pass
+
+
 class _ConfigUnavailable(Exception):
     pass
 
@@ -196,7 +200,7 @@ class _Ripgrep:
             raise _Limit("Search cancelled.")
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
-            raise _Limit("Search exceeded its time limit.")
+            raise _TimeLimit("Search exceeded its time limit.")
         return remaining
 
     def _long_listing(self, cwd, args):
@@ -235,8 +239,6 @@ class _Ripgrep:
         self.runs -= 1
         # Reserve output for verification while the candidate reader is live.
         budget = self.left if candidate is None else self.left // 2
-        if candidate is not None:
-            self.left -= budget
         out, err = bytearray(), bytearray()
         with subprocess.Popen((*command, *args), cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
@@ -269,13 +271,17 @@ class _Ripgrep:
                 else:
                     finished.put(None)
 
+            readers = []
+            self.left -= budget
             try:
                 # Readers own their pipes. If tree cleanup fails, closing a
                 # busy buffered stream in Popen.__exit__ would block again.
                 stdout, stderr = proc.stdout, proc.stderr
                 proc.stdout = proc.stderr = None
-                Thread(target=read, args=(stdout, out, budget), daemon=True).start()
-                Thread(target=read, args=(stderr, err, min(8192, budget)), daemon=True).start()
+                for args in ((stdout, out, budget), (stderr, err, min(8192, budget))):
+                    reader = Thread(target=read, args=args, daemon=True)
+                    reader.start()
+                    readers.append(reader)
                 # React to either pipe without waiting for the other to close.
                 pending = 2
                 seen = 0
@@ -283,10 +289,8 @@ class _Ripgrep:
                     item = wait(finished.get)
                     if isinstance(item, bytes):
                         seen += 1
-                        if candidate(item):
+                        if candidate(item) or seen == _CANDIDATE_LIMIT:
                             break
-                        if seen == _CANDIDATE_LIMIT:
-                            raise _Limit("Candidate limit reached.")
                         continue
                     if item is not None:
                         raise item
@@ -296,14 +300,19 @@ class _Ripgrep:
                 else:
                     wait(proc.wait)
             finally:
-                if proc.poll() is None:
-                    if os.name == "nt":
-                        from .runner import _kill_windows_tree
-                        _kill_windows_tree(proc)
-                    proc.kill()
-            if candidate is not None:
-                self.left += budget
-            self.left -= len(out) + len(err)
+                try:
+                    if proc.poll() is None:
+                        if os.name == "nt":
+                            from .runner import _kill_windows_tree
+                            _kill_windows_tree(proc)
+                        proc.kill()
+                finally:
+                    # Early stops can leave both readers draining. A wrapper's
+                    # child may hold a pipe open, so never wait indefinitely.
+                    for reader in readers:
+                        reader.join(timeout=0.05)
+                    if not any(reader.is_alive() for reader in readers):
+                        self.left = max(0, self.left + budget - len(out) - len(err))
             if len(out) + len(err) > budget or len(err) > 8192:
                 raise _OutputLimit(out, budget)
             return proc.returncode, out, err
@@ -832,7 +841,7 @@ def _hit_outside_path(rg, workspace, target, glob, literal, limit):
     selection = ("--glob", glob) if glob else ()
     flags = selection
     # Unlike a positive --glob, a filename type still honors ignores.
-    if positive and "/" not in glob:
+    if positive:
         flags = ("--type-add", "probe:" + glob, "--type", "probe")
     exclude = "!/" + "/".join(map(_literal_glob, target.relative_to(workspace).parts))
     folder = None
@@ -852,6 +861,8 @@ def _hit_outside_path(rg, workspace, target, glob, literal, limit):
                 return False
         except (OSError, ValueError):
             return False
+        if rg.in_metadata(str(path.parent)):
+            return False
         filters = tuple(_prune(rel.parts))
         if positive and path not in _files(rg, workspace, "--no-require-git", "--hidden", *filters):
             return False
@@ -862,11 +873,9 @@ def _hit_outside_path(rg, workspace, target, glob, literal, limit):
         folder = rel.parent
         return True
 
-    code, _, err = rg.run(workspace, "--no-require-git", "--threads=8", "--line-buffered",
-                          "--files-with-matches", "--no-mmap", *literal, *flags, "--glob", exclude,
-                          *_METADATA, "--", ".", candidate=verify)
-    if folder is None and (code not in (0, 1) or err):
-        raise _Incomplete("Incomplete workspace search.")
+    cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+    rg.run(workspace, "--no-require-git", f"--threads={min(4, cpus or 1)}", "--line-buffered", "--files-with-matches",
+           "--no-mmap", *literal, *flags, "--glob", exclude, *_METADATA, "--", ".", candidate=verify)
     return folder
 
 
@@ -1340,7 +1349,8 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
             _attribute(rg, root, base, examples)
         except (_Incomplete, OSError):
             pass  # Optional provenance can run out of time after exclusions are accounted for.
-    if matches is not None and workspace is not None and target != workspace and not matched and not extra_detail:
+    if (matches is not None and workspace is not None and target != workspace and not matched and not extra_detail
+            and not (glob and ("/" in glob or "\\" in glob))):
         # Defer the walk until the agent has checked for higher priority hints.
         matches.probe_path = partial(_hit_outside_path, rg, workspace, target, glob, literal, limit)
     if not selected:

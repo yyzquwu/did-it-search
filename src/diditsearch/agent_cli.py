@@ -45,13 +45,9 @@ _TOOLS = {
          "skipped_paths_withheld": {"type": "boolean", "const": True,
                                     "description": "Present when the output filter withheld a skipped example."},
          "next_step": {"type": "object", "required": ["action"],
-                       "description": _REVIEW_IGNORE_RULES + " For retry_ignore_case, repeat the same pattern, "
-                                      "path and glob with ignore_case: true. After a miss, the tool can spend "
-                                      "up to 250 ms total checking other capitalization and visible text files "
-                                      "in the same folder without the filename glob, but review_glob still "
-                                      "requires approval. Not in 0.9.0 yet — review_path asks for approval to retry "
-                                      "the same literal and glob in the suggested folder or workspace. "
-                                      "The check shares the 250 ms budget."}},
+                       "description": _REVIEW_IGNORE_RULES + " For retry_ignore_case, repeat with ignore_case: true. "
+                                      "Ask before dropping the glob (review_glob) or retrying the same literal "
+                                      "and glob in the suggested folder or workspace (review_path)."}},
     ),
 }
 
