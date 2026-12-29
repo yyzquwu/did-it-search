@@ -129,10 +129,7 @@ def _git_head(path):
         return os.open(name, flags | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0))
 
     try:
-        mode = path.lstat().st_mode
-        if stat.S_ISLNK(mode):
-            return os.readlink(path).startswith("refs/")
-        if not stat.S_ISREG(mode):
+        if not stat.S_ISREG(path.lstat().st_mode):
             return False
         with open(path, "rb", buffering=0, opener=opener) as file:
             if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
@@ -140,10 +137,9 @@ def _git_head(path):
             head = file.read(80)
     except OSError:
         return False
-    if re.match(rb"ref:[ \t]*refs/", head):
-        return True
-    oid = head.removesuffix(b"\n").removesuffix(b"\r")
-    return len(oid) in (40, 64) and re.fullmatch(rb"[0-9a-fA-F]+", oid) is not None
+    return head.startswith(b"ref: refs/") or re.fullmatch(
+        rb"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})(?:\r?\n)?", head
+    ) is not None
 
 
 class _Ripgrep:

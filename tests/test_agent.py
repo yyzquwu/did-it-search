@@ -123,10 +123,21 @@ class AgentTests(unittest.TestCase):
             self.assertFalse(_git_head(Path(os.devnull)))
             head.unlink()
             head.symlink_to("refs/heads/main")
-            self.assertTrue(_git_head(head))
-            head.unlink()
-            head.symlink_to("other/refs/heads/main")
             self.assertFalse(_git_head(head))
+
+    def test_linked_head_keeps_source(self):
+        self.put("fixture/config", "")
+        self.put("fixture/objects/source.py")
+        (self.root / "fixture/refs").mkdir()
+        try:
+            (self.root / "fixture/HEAD").symlink_to("refs/heads/main")
+        except OSError as exc:
+            self.skipTest(str(exc))
+        for dangling in (True, False):
+            if not dangling:
+                self.put("fixture/refs/heads/main", "a" * 40)
+            self.assertEqual(explain("needle", self.root)["status"], "matched")
+            self.assertEqual(diagnose_search(self.root, "needle")["matching_paths"], ["fixture/objects/source.py"])
 
     def test_partial_git_layout_and_nested_checkout_are_source(self):
         self.put("fixture/HEAD", "sample")
@@ -134,11 +145,12 @@ class AgentTests(unittest.TestCase):
         self.put("fixture/objects/sample.py")
         self.assertEqual(diagnose_search(self.root, "needle")["matching_files"], 2)
         self.put("fixture/config", "[core]\n\tbare = true\n")
-        for head in ("sample", "f" * 41, "ref: other/", "a" * 40 + "\nextra", "0" * 4096):
+        for head in ("sample", "f" * 41, "ref: other/", "a" * 40 + "\nextra", "0" * 4096,
+                     "ref:refs/", "ref:\trefs/", "ref:  refs/heads/main", "f" * 40 + " "):
             self.put("fixture/HEAD", head)
             self.assertEqual(explain("needle", self.root)["status"], "matched")
             self.assertEqual(diagnose_search(self.root, "needle")["matching_files"], 2)
-        for head in ("a" * 40, "F" * 64 + "\r\n", "ref:refs/", "ref:\t refs/heads/main\nextra",
+        for head in ("a" * 40, "a" * 40 + "\n", "F" * 64 + "\r\n", "ref: refs/",
                      "ref: refs/heads/.invalid", "ref: refs/heads/" + "long/" * 220 + "main\n"):
             self.put("fixture/HEAD", head)
             self.assertEqual(diagnose_search(self.root, "needle")["files_searched"], 0)
