@@ -4,7 +4,7 @@ import os
 import re
 from pathlib import PurePath
 
-from .explain import _explain, _Incomplete, _INVALID_UTF8, _Matches, _path, _rg_path, _TimeLimit
+from .explain import _explain, _Incomplete, _INVALID_UTF8, _Matches, _path, _rg_path, _TimeLimit, _VARIANT_NOTE
 
 
 def _relative(name):
@@ -163,7 +163,13 @@ def diagnose_search(root, pattern, path=".", glob=None, *, timeout=5.0, ignore_c
             and not _REGEX_SYNTAX.search(pattern)):
         if matches.glob_incomplete:
             summary += " Check without the glob incomplete."
-        if matches.probe_path:
+        if matches.variant and result["next_step"]["action"] == "report_scoped_miss":
+            file, line = matches.variant
+            name = file.relative_to(root).as_posix()
+            if len(name) <= 1024 and "\\" not in name and _relative(name):
+                result["next_step"] = {"action": "review_variant", "path": name, "line": line}
+                summary += " " + _VARIANT_NOTE
+        elif matches.probe_path:
             try:
                 folder = matches.probe_path()
             except _TimeLimit:

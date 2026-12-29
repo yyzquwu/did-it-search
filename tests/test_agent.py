@@ -586,6 +586,138 @@ class AgentTests(unittest.TestCase):
         with patch("diditsearch.explain._PROBE_SECONDS", 0):
             self.check("no_match", 1, "report_scoped_miss", glob="*.cpp")
 
+    def test_variant_whole_phrase_and_first_visible_line(self):
+        self.put("sample", "superUsernameBackup\nuser  nameSuffix\n" + "\n" * 248 + "  user  name\n--no-ignore-parent")
+        for query in ("user name", " user name "):
+            result = self.check("no_match", 1, "review_variant", pattern=query)
+            self.assertEqual(result["next_step"]["line"], 251)
+        for query in ("ignoreParent", "noIgnore"):
+            self.check("no_match", 1, "report_scoped_miss", pattern=query)
+        self.check("no_match", 1, "review_variant", pattern="noIgnoreParent")
+
+    def test_variant_edges_with_underscore_or_mark(self):
+        for query, decoy, name in (
+            ("_private_name", "other_privateName", "_privateName"),
+            ("private_name_", "privateName_other", "privateName_"),
+            ("client cafe\u0301", "clientCafe\u0301Backup", "clientCafe\u0301"),
+            ("private_name\u203f", "privateName\u203fBackup", "privateName\u203f"),
+            ("\u200dprivate_name", "other\u200dprivateName", "\u200dprivateName"),
+        ):
+            with self.subTest(query=query):
+                self.put("sample", f"{decoy}\n")
+                self.check("no_match", 1, "report_scoped_miss", pattern=query)
+                self.put("sample", f"{decoy}\n{name}\n")
+                self.assertEqual(self.check("no_match", 1, "review_variant", pattern=query)["next_step"]["line"], 2)
+
+    def test_variant_cli_case_only(self):
+        file = self.put("sample", "PLEASE WAIT")
+        self.assertIn("capitalization", explain("please wait", file)["detail"])
+        self.check("no_match", 1, "retry_ignore_case", pattern="please wait")
+
+    def test_variant_rechecks_parent_after_scan(self):
+        self.put("src/main.py", "search_parallel")
+        run = _Ripgrep.run
+
+        def swap(rg, cwd, *args, **kwargs):
+            result = run(rg, cwd, *args, **kwargs)
+            if "--replace=X" in args:
+                folder = self.root / "src"
+                moved = folder.rename(self.root / "moved")
+                try:
+                    folder.symlink_to(moved, target_is_directory=True)
+                except OSError:
+                    folder.mkdir()
+            return result
+
+        with patch.object(_Ripgrep, "run", swap):
+            self.check("no_match", 1, "report_scoped_miss", "src", pattern="searchParallel")
+
+    def test_variant_location_without_source_or_literal_counts(self):
+        for query, spelling in [
+            ("searchParallel", "search_parallel"), ("search_parallel", "SEARCH-Parallel"),
+            ("header='cache'", 'header = "cache"'), ("def send_file(path:", "def send_file(\r\n\tpath:"),
+            ("sqlite3_step (", "sqlite3_step("), ("register[0].value ()", "register[0].value()"),
+        ]:
+            with self.subTest(query=query):
+                file = self.put("src/main.py", "other\n" + "private" * 20000 + "\x1b" + spelling + " private")
+                result = self.check("no_match", 1, "review_variant", "src", "*.py", query)
+                self.assertEqual(result["next_step"], {"action": "review_variant", "path": "src/main.py", "line": 2})
+                self.assertEqual((result["matching_files"], result["matching_paths"]), (0, []))
+                self.assertNotIn("private", json.dumps(result))
+                self.assertIn("different spacing", result["summary"])
+                self.assertIn("different spacing", explain(query, file)["detail"])
+
+    @patch("diditsearch.explain._PROBE_SECONDS", 3)
+    def test_scoped_hint_order(self):
+        query = "searchParallel"
+        self.put("outside.py", query)
+        self.put("src/main.py", "SEARCHPARALLEL search_parallel")
+        self.put("src/helper.js", query)
+        with patch("diditsearch.explain._hit_outside_path") as outside:
+            self.check("no_match", 1, "retry_ignore_case", "src", "*.py", query)
+            self.put("src/main.py", "search_parallel")
+            self.check("no_match", 1, "review_glob", "src", "*.py", query)
+            self.put("src/helper.js", "other")
+            self.check("no_match", 1, "review_variant", "src", "*.py", query)
+            outside.assert_not_called()
+        self.put("src/main.py", "other")
+        self.check("no_match", 1, "review_path", "src", "*.py", query)
+
+    def test_variant_scope_and_existing_advice(self):
+        self.put("src/main.py", "other")
+        self.put("src/.ignore", "skip.py\n")
+        for name in ("src/skip.py", "src/.hidden/file.py", "src/helper.js", "outside.py"):
+            self.put(name, "search_parallel")
+        query = "searchParallel"
+        result = diagnose_search(self.root, query, "src", "*.py")
+        self.assertNotIn("different spacing", result["summary"])
+        self.put("src/main.py", "search_parallel")
+        self.put("src/helper.js", query)
+        self.check("partial", 1, "review_glob", "src", "*.py", query)
+        self.put("src/main.py", "SEARCHPARALLEL search_parallel")
+        self.check("partial", 1, "retry_ignore_case", "src", "*.py", query)
+        self.put("src/main.py", "search_parallel")
+        self.check("matched", 2, "report_match", "src", pattern=query)
+
+    def test_variant_threshold_escaping_and_invalid_bytes(self):
+        file = self.put("main.py", "setIn timeOut register0Xvalue() prefix_search_parallel_more")
+        for query in ("set_in", "time_out", "register[0].value ()", "searchParallel"):
+            self.check("no_match", 1, "report_scoped_miss", pattern=query)
+        file.write_bytes(b"\xffPRIVATE\nsearch_parallel\n")
+        result = self.check("no_match", 1, "review_variant", pattern="searchParallel")
+        self.assertNotIn("PRIVATE", json.dumps(result))
+        self.check("partial", 1, "review_encoding", pattern="searchParallel", ignore_case=True, complete=False)
+        file.write_bytes(b"\x00search_parallel")
+        self.assertNotIn("different spacing", diagnose_search(self.root, "searchParallel")["summary"])
+
+    def test_variant_uses_classified_paths_and_preserves_link_counts(self):
+        file = self.put("main.py", "search_parallel")
+        os.link(file, self.root / "alias.py")
+        result = self.check("no_match", 2, "review_variant", pattern="searchParallel", ignore_case=True)
+        self.assertIn(result["next_step"]["path"], ("main.py", "alias.py"))
+        self.assertEqual(result["matching_files"], 0)
+        exact = self.check("matched", 2, "report_match", pattern="search_parallel")
+        self.assertEqual(exact["matching_files"], 2)
+
+    def test_variant_one_call_shared_deadline_and_silent_failure(self):
+        self.put("main.py", "search_parallel")
+        run = _Ripgrep.run
+        deadlines = []
+
+        def record(rg, cwd, *args, **kwargs):
+            if "--ignore-case" in args:
+                deadlines.append(rg.deadline)
+            if "--replace=X" in args:
+                return 0, b"./outside.py\x001:X\n", b""
+            return run(rg, cwd, *args, **kwargs)
+
+        with patch.object(_Ripgrep, "run", record):
+            miss = self.check("no_match", 1, "report_scoped_miss", pattern="searchParallel")
+        self.assertEqual(len(deadlines), 2)
+        self.assertEqual(deadlines[0], deadlines[1])
+        with patch("diditsearch.explain._PROBE_SECONDS", 0):
+            self.assertEqual(miss, diagnose_search(self.root, "searchParallel"))
+
     def test_case_hint_uses_ripgrep_unicode_folding(self):
         self.put("sample", "CAFÉ ſ K")
         with patch("diditsearch.explain._LARGE_TREE", 1):
