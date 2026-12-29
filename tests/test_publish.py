@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import subprocess
 import textwrap
 import threading
 import unittest
@@ -15,6 +16,13 @@ INDEX = "/simple/did-it-search/"
 WHEEL = "did_it_search-0.10.0-py3-none-any.whl"
 SDIST = "did_it_search-0.10.0.tar.gz"
 FILES = [(WHEEL, "a" * 64), (SDIST, "b" * 64)]
+BASE = "did-it-search==0.10.0"
+EXTRA = "did-it-search[mcp]==0.10.0"
+READY = subprocess.CompletedProcess([], 0, "did-it-search 0.10.0\n", "")
+
+
+def stale(spec):
+    return subprocess.CompletedProcess([], 1, "", f"Because there is no version of\n  {spec} and you require {spec}")
 
 
 def metadata(path, *files):
@@ -27,7 +35,7 @@ class PublishTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         workflow = Path(__file__).resolve().parents[1] / ".github/workflows/publish.yml"
-        cls.step = workflow.read_text().split("Verify both distributions on PyPI")[1].split("      - name:")[0]
+        cls.step, cls.smoke = workflow.read_text().split("Verify both distributions on PyPI")[1].split("      - name:")
         script = textwrap.dedent(cls.step.split("<<'PY'\n")[1]).removesuffix("PY\n")
         cls.script = script.replace("from time import monotonic, sleep", "")
 
@@ -54,7 +62,7 @@ class PublishTests(unittest.TestCase):
         threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
         cls.script = cls.script.replace("https://pypi.org", f"http://127.0.0.1:{server.server_port}")
 
-    def check_step(self, release, index, error=None, *, reset=None, late=None):
+    def check_step(self, release, index, error=None, *, reset=None, late=None, probes=None):
         requests = self.server.requests = []
         self.server.responses = {RELEASE: release, INDEX: index}
         expected = [RELEASE] * len(release) + [INDEX] * len(index)
@@ -76,14 +84,24 @@ class PublishTests(unittest.TestCase):
             return original_read(response, *args)
 
         output = io.StringIO()
-        with (patch.dict(os.environ, WHEEL_SHA256="A" * 64, SDIST_SHA256="B" * 64),
+        calls = []
+
+        def probe(args, *, timeout, **kwargs):
+            self.assertEqual(requests, expected)
+            self.assertEqual(args[1:], ["--refresh", "--from", args[3], "did-it-search", "--version"])
+            self.assertEqual(timeout, 295 - now)
+            calls.append(args[3])
+            return next(probes) if probes else READY
+
+        with (patch.dict(os.environ, WHEEL_SHA256="A" * 64, SDIST_SHA256="B" * 64, RUNNER_TEMP="runner"),
+              patch.object(subprocess, "run", probe),
               patch.object(HTTPResponse, "read", read), redirect_stdout(output)):
             try:
                 exec(self.script, {"monotonic": lambda: now, "sleep": advance})
             except SystemExit as exc:
                 self.assertIsNotNone(error, str(exc))
                 self.assertIn(error, str(exc))
-                self.assertIn(expected[-1], str(exc))
+                self.assertIn(calls[-1] if calls else expected[-1], str(exc))
             else:
                 self.assertIsNone(error)
         if error == "Timed out" and not late:
@@ -91,6 +109,32 @@ class PublishTests(unittest.TestCase):
             self.assertIn(expected[-1], output.getvalue())
         else:
             self.assertEqual(requests, expected)
+        if probes is None:
+            self.assertEqual(calls, [] if error else [BASE, EXTRA])
+        return calls, now
+
+    def test_uvx_visibility(self):
+        release = metadata(RELEASE, *FILES)
+        index = metadata(INDEX, *FILES)
+        replies = iter([stale(BASE), READY, stale(EXTRA), READY])
+        self.assertEqual(self.check_step([None, release], [index], probes=replies),
+                         ([BASE, BASE, EXTRA, EXTRA], 15))
+        replies = iter([READY] + [stale(EXTRA)] * 58)
+        self.assertEqual(self.check_step([None, release], [index], "Timed out waiting for uvx", probes=replies),
+                         ([BASE] + [EXTRA] * 58, 295))
+        self.assertLess(self.smoke.index("export UV_OFFLINE=1"), self.smoke.index('"$uvx" --from'))
+        self.assertIn('args=["--offline", "--from", "' + EXTRA + '"', self.smoke)
+
+    def test_uvx_defects_fail_immediately(self):
+        for failure, message in [
+            (stale("dependency==1"), "dependency==1"),
+            (subprocess.CompletedProcess([], 1, "", "ImportError"), "ImportError"),
+            (subprocess.CompletedProcess([], 0, "did-it-search 0.9.0", ""), "Unexpected version"),
+        ]:
+            with self.subTest(message=message):
+                result = self.check_step([metadata(RELEASE, *FILES)], [metadata(INDEX, *FILES)],
+                                         message, probes=iter([READY, failure]))
+                self.assertEqual(result, ([BASE, EXTRA], 0))
 
     def test_visibility(self):
         release = metadata(RELEASE, *FILES)
