@@ -487,6 +487,23 @@ def _suffix(glob):
     return glob[1:] if glob and re.fullmatch(r"\*\.[a-zA-Z0-9_]+", glob) else None
 
 
+def _has_extension_file(target, glob):
+    # One regular child proves the unfiltered glob nonempty. Leave recursive
+    # walks, errors and other glob syntax to the normal quiet probe.
+    suffix = _suffix(glob)
+    if suffix:
+        try:
+            with os.scandir(target) as entries:
+                for entry in islice(entries, 32):
+                    if not entry.name.endswith(suffix) or os.path.normcase(entry.name) == ".git":
+                        continue
+                    if entry.is_file(follow_symlinks=False):
+                        return True
+        except OSError:
+            pass
+    return False
+
+
 def _positive_files(rg, target, eligible, glob):
     # A literal extension needs no second listing of each visible parent.
     suffix = _suffix(glob)
@@ -676,14 +693,22 @@ def _classify(rg, base, batch, use_config):
     return paths, excluded, clean and verified
 
 
-def _hit_without_glob(rg, root, outer, target, eligible, literal, limit):
-    # Positive globs can expose hidden paths. Recompute normal visibility
-    # with the same workspace and parent rules before reading any extra file.
+def _hit_without_glob(rg, root, outer, target, eligible, literal, limit, listing):
     # Bound path decoding and sorting between deadline checks.
     rg.left = min(rg.left, 128 * 1024)
-    visible, incomplete = _workspace_paths(rg, root, outer, target, False)
-    if incomplete:
-        return False
+    # The original ignore-aware walk included hidden names. Reuse it only
+    # when --hidden made no difference, including on the way to the target.
+    if listing is not None:
+        for path in listing | (_parents(root, listing) - {root}):
+            rg.remaining()
+            if _hidden(path):
+                listing = None
+                break
+    visible = listing
+    if visible is None:
+        visible, incomplete = _workspace_paths(rg, root, outer, target, False)
+        if incomplete:
+            return False
     visible.difference_update(eligible)
     if outer is not None:
         visible = _restricted(rg, outer, target, visible, "--hidden", "--no-ignore-vcs")
@@ -895,7 +920,7 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
             scope = _selected(rg, target, False, glob, workspace)
         elif workspace is None:
             scope = _files(rg, target, "--no-require-git", *glob_args)
-        elif explicit:
+        elif explicit and not _has_extension_file(target, glob):
             # A quiet name-only probe can prove a glob empty without printing
             # every unrelated filename. Include hidden and ignored candidates.
             code, _, err = rg.run(target, *_LIST, "--quiet", "--no-ignore", "--hidden", *glob_args,
@@ -909,6 +934,7 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                           if (p / ".ignore").is_file() or (p / ".rgignore").is_file()), None)
         incomplete = False
         pending = set()
+        listing = None
         if workspace is not None:
             eligible, incomplete = _workspace_paths(
                 rg, root, outer, target, explicit, glob if directory else None, matches=matches
@@ -917,6 +943,8 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                 eligible &= scope
             else:
                 if explicit:
+                    if outer is None and len(eligible) <= 1024:
+                        listing = eligible
                     eligible, pending = _positive_files(rg, target, eligible, glob)
                 scope |= eligible
         elif scope and (explicit or root != target):
@@ -1203,7 +1231,7 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                     matches.case_hit = code == 0 and not err
                     break
             if probe_glob and not matches.case_hit:
-                matches.glob_hit = _hit_without_glob(rg, root, outer, target, eligible, literal, limit)
+                matches.glob_hit = _hit_without_glob(rg, root, outer, target, eligible, literal, limit, listing)
         except (_Incomplete, _ConfigUnavailable, OSError, ValueError):
             pass
     status = "matched" if matched else "partial" if ignored or binary or encoding_note else "no_match"
