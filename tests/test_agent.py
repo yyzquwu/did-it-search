@@ -190,21 +190,48 @@ class AgentTests(unittest.TestCase):
         last = self.large_files()
         self.put(".ignore", "y\n")
         run = _Ripgrep.run
-        for child in (True, False):
+        for child in (True, False, None):
             def replace(rg, cwd, *args, **kwargs):
                 if "--text" in args and last.is_file():
                     last.unlink()
                     last.mkdir()
                     if child:
                         self.put("last.go/y")
+                elif "--files-without-match" in args and child is None:
+                    last.rmdir()
+                    last.touch()
                 return run(rg, cwd, *args, **kwargs)
 
             with self.subTest(child=child), patch.object(_Ripgrep, "run", replace):
                 report = diagnose_search(self.root, "needle")
                 self.assertEqual((report["status"], report["files_searched"], report["matching_paths"]),
-                                 ("partial", 511, []), report)
-            shutil.rmtree(last)
-            last.touch()
+                                 ("partial", 512 if child is None else 511, []), report)
+                self.assertFalse(report["coverage_complete"])
+                self.assertEqual(report["skipped_paths"], [])
+            if last.is_dir():
+                shutil.rmtree(last)
+                last.touch()
+
+    def test_large_ignored_config_falls_back_once(self):
+        self.large_files(width=0)
+        self.put("café.go")
+        run = _Ripgrep.run
+
+        def ignore_config(rg, cwd, *args, **kwargs):
+            nonlocal attempts
+            if kwargs.pop("config", None):
+                attempts += 1
+            return run(rg, cwd, *args, **kwargs)
+
+        for encoding, limit, expected in (("utf-8", 6, 1), ("iso8859-1", 3, 0)):
+            attempts = 0
+            with (self.subTest(encoding=encoding), patch("sys.getfilesystemencoding", return_value=encoding),
+                  patch("diditsearch.explain._GLOB_LIMIT", 3000),
+                  patch("diditsearch.explain._PROCESS_LIMIT", limit),
+                  patch.object(_Ripgrep, "run", ignore_config)):
+                report = self.check("matched", 513, "report_match")
+                self.assertEqual(report["matching_paths"], ["café.go"])
+                self.assertEqual(attempts, expected)
 
     def test_large_unexpected_literal_name(self):
         self.large_files()

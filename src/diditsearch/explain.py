@@ -5,6 +5,7 @@ import os
 import re
 import stat
 import subprocess
+import sys
 import time
 from contextlib import ExitStack
 from heapq import nsmallest
@@ -555,6 +556,9 @@ def _scan_files(rg, base, flags, paths, use_config):
     # follows the last NUL, so even a filename containing newlines is safe.
     names, _, stats = out.rpartition(b"\0")
     count = re.search(rb"(?m)^(\d+) files searched\r?$", stats)
+    if paths and count and count[1] == b"0":
+        # A launcher may have discarded RIPGREP_CONFIG_PATH.
+        raise _ConfigUnavailable
     full = count is not None and int(count[1]) == len(paths)
     return names, code in (0, 1) and not err, full
 
@@ -562,7 +566,7 @@ def _scan_files(rg, base, flags, paths, use_config):
 def _classify(rg, base, batch, use_config):
     # Print only binary names in large batches. On read errors require
     # positive evidence of text before accepting any matches.
-    clean = True
+    clean = full = True
     if use_config:
         flags = ("--text", "--files-with-matches", "-e", r"\x00")
         out, clean, full = _scan_files(rg, base, flags, batch, use_config)
@@ -575,10 +579,12 @@ def _classify(rg, base, batch, use_config):
             return paths, excluded, True
 
     flags = ("--text", "--files-without-match", "-e", r"\x00")
-    out, verified, _ = _scan_files(rg, base, flags, batch, use_config)
+    out, verified, retried_full = _scan_files(rg, base, flags, batch, use_config)
     text = _names(out)
     paths = [name for name in batch if Path(name) in text]
-    return paths, set(map(Path, batch)) - text, clean and verified
+    # A skipped path is not evidence of a binary file, even after a retry.
+    excluded = set(map(Path, batch)) - text if full and retried_full else None
+    return paths, excluded, clean and verified
 
 
 def _inventory(rg, target, suffix, known, *, hidden=False):
@@ -825,7 +831,10 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         suffix = _suffix(glob)
         compact = large and (glob is None or suffix is not None)
         # Fall back to argv for names that config would split, trim or fail to decode.
-        use_config = large and all(str(p).isprintable() and not p.name[-1].isspace() for p in chain(eligible, pending))
+        use_config = large and sys.getfilesystemencoding() == "utf-8" and all(
+            str(p).isprintable() and not p.name[-1].isspace() for p in chain(eligible, pending)
+        )
+        short_batch = False
 
         def confirm(paths, out):
             nonlocal matched
@@ -840,8 +849,11 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
             return confirmed == hits
 
         def scan(batch, *, grouped=False, config=False):
-            nonlocal incomplete, searched
+            nonlocal incomplete, searched, short_batch
             paths, excluded, classified = _classify(rg, base, batch, config)
+            if excluded is None:
+                short_batch = True
+                excluded = ()
             if not classified:
                 if grouped:
                     raise _Incomplete("Incomplete binary check.")
@@ -936,18 +948,24 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                 scope.update(recovered)
                 eligible.update(recovered)
 
+        config_failed = False
         for batch in batches():
-            try:
-                scan(batch, config=use_config)
-            except _ConfigUnavailable:
-                # Retry only this uncommitted batch within the argv cap.
-                for small in _batches((base / name for name in batch), base, limit):
-                    scan(small)
+            if not config_failed:
+                try:
+                    scan(batch, config=use_config)
+                    continue
+                except _ConfigUnavailable:
+                    config_failed = True
+            # Remaining config batches can also exceed the argv cap.
+            for small in _batches((base / name for name in batch), base, limit):
+                scan(small)
         if incomplete:
             raise _Incomplete("Ripgrep could not read or search all eligible files.")
         if filter_reason:
             raise filter_reason
         count = searched
+        if short_batch:
+            raise _Incomplete("Incomplete binary check.")
         # Count excluded names after searching so a large ignored tree cannot hide a verified hit.
         if compact:
             selected = scope | _inventory(rg, target, suffix, scope)
