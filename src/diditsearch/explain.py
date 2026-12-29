@@ -782,7 +782,8 @@ def _skip_note(ignored, hidden, binary):
 
 
 def explain(pattern, path=".", glob=None, *, timeout=5.0) -> ExplainReport:
-    """Explain a local search without reading the contents of ignored or linked files.
+    """Explain a local search. Literal matching excludes ignored files and links.
+    Git metadata detection can read up to 80 bytes from a regular `HEAD` file even when it is ignored.
 
     Directories use directory-relative globs and ripgrep's default hidden-file rules
     unless a positive glob selects hidden entries.

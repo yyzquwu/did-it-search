@@ -1,12 +1,10 @@
 # Did It Search?
 
-Before I remove a function, I look for its callers. When the search comes back empty, I want to know which files it actually checked.
+Did It Search? reports how many files a literal search checked, shows skipped paths and identifies Git ignore rules when it can verify them.
 
-I built **Did It Search?** to explain what a literal repository search covered. It shows skipped paths, identifies a Git ignore rule when it can verify one and suggests a command to check a file directly. It also includes eight small repositories for testing how a search tool reports its results.
+## Install and try it
 
-## Find the missing caller
-
-With [ripgrep](https://github.com/BurntSushi/ripgrep#installation), Git and `uvx` installed, try the demo from any directory.
+Put [ripgrep](https://github.com/BurntSushi/ripgrep#installation) on PATH. With Git and `uvx`, run the demo from any directory. For a persistent install, use Python 3.11+ and `python -m pip install did-it-search==0.7.0`.
 
 ```sh
 uvx did-it-search demo
@@ -22,16 +20,9 @@ The only call to `legacy_export` lives in `generated/client.ts`. A normal direct
 uvx did-it-search explain load_settings . --glob '*.py'
 ```
 
-Replace `load_settings` with a case-sensitive literal. The glob is relative to the directory you pass. For a persistent install, use Python 3.11+ and `python -m pip install did-it-search==0.6.0`. The installed `explain` command needs ripgrep on PATH. Git adds ignore-rule attribution when available.
+Replace `load_settings` with a case-sensitive literal. A directory glob starts at the directory you search. For a file under the current directory, match its path from the current directory. For example, `src/app.py` matches `src/*.py` when named directly and `*.py` when searching `src`.
 
-From this checkout, try the same literal with and without a file filter.
-
-```sh
-did-it-search explain createGrepTool src/diditsearch --glob '*.rs'
-did-it-search explain createGrepTool src/diditsearch
-```
-
-The first command selects zero Rust files. The second finds the literal. Run `rg -n -F -- createGrepTool src/diditsearch` to see the matching line in `pi_adapter.mjs`.
+Use `--json` for automation. An unknown `files_searched` is `null`. Inspect up to three `skipped_paths` and decide whether to run the suggested `follow_up_argv`. Suggested commands run plain ripgrep and can include Git data that `explain` excludes. A directory can represent many skipped files.
 
 | `explain` result | Exit | How I read it |
 | --- | ---: | --- |
@@ -41,18 +32,7 @@ The first command selects zero Rust files. The second finds the literal. Run `rg
 | `partial` | 2 | Check exclusions or resource limits before drawing a conclusion. |
 | `missing_path` or `error` | 2 | Check the path, dependencies and diagnostic. |
 
-### Read the evidence
-
-The report shows up to three skipped paths. A directory can represent many files. Outside the temporary demo, you decide whether to run a suggested follow-up. A skipped filename alone tells you nothing about its contents.
-
-Add `--json` for automation. `files_searched` is `null` if the count is unknown. `skipped_paths` contains the examples and `follow_up_argv` holds the optional command as arguments. Printed commands use PowerShell on Windows and shell quoting on Unix. A `partial` result can have `coverage_complete: true` when the command accounted for all exclusions.
-
-- **Live files.** Searches run without a snapshot, so moving text between batches can hide a match and replacing a file with a symlink can redirect a read even with complete coverage.
-- **Ignore rules.** The command respects them even for an explicit filename or a positive glob. It can count excluded paths by name without opening their contents. An uncertain rule is reported as `null`.
-- **Hidden and binary files.** To inspect a hidden directory such as `.github/workflows`, name it directly. Eligible empty files count as searched. Binary detection looks for NUL bytes after ripgrep decodes the input.
-- **Large trees.** The default time budget is five seconds. Try `--timeout 15` for a longer search. Narrow the path if counting exclusions exhausts the 4 MiB output or process budget. A confirmed match survives an incomplete count.
-
-**In this checkout (unreleased)**, a folder without its own `.git` counts as Git metadata if it has `objects` and `refs` directories, a `config` file, and a regular `HEAD` file that starts with `ref: refs/` or consists of a 40- or 64-digit hexadecimal object ID. The tool does not check whether the reference is valid. Metadata folders, including copies of Git directories in test data, are excluded from searches, counts and skipped examples even with complete coverage. A nested folder with its own `.git` starts a new source tree and is searched. Shared `info/exclude` rules in linked worktrees and submodules still depend on ripgrep's own discovery.
+A `partial` result can have `coverage_complete: true` when the search accounted for all exclusions. See [search limits](#search-limits) before relying on a miss.
 
 ## Use it from an agent
 
@@ -60,9 +40,9 @@ Try `diagnose_search` in an empty directory with ripgrep on PATH.
 
 ```sh
 echo 'load_settings()' > app.py
-uvx --from did-it-search==0.6.0 did-it-search-agent --describe
-echo '{"pattern":"load_settings","glob":"*.rs"}' | uvx --from did-it-search==0.6.0 did-it-search-agent --root . --call diagnose_search
-echo '{"pattern":"load_settings"}' | uvx --from did-it-search==0.6.0 did-it-search-agent --root . --call diagnose_search
+uvx --from did-it-search==0.7.0 did-it-search-agent --describe
+echo '{"pattern":"load_settings","glob":"*.rs"}' | uvx --from did-it-search==0.7.0 did-it-search-agent --root . --call diagnose_search
+echo '{"pattern":"load_settings"}' | uvx --from did-it-search==0.7.0 did-it-search-agent --root . --call diagnose_search
 ```
 
 The Rust glob selects nothing (`status: no_files`, `next_step.action: review_glob`). The second call drops the glob and finds the caller (`status: matched`, `matching_files: 1`, `matching_paths: ["app.py"]`). No suggested search runs automatically.
@@ -70,24 +50,27 @@ The Rust glob selects nothing (`status: no_files`, `next_step.action: review_glo
 For a local [MCP](https://modelcontextprotocol.io/specification/2025-11-25/server/tools) client, use the `mcp` extra and set the workspace root in the stdio configuration.
 
 ```json
-{"mcpServers":{"search":{"command":"uvx","args":["--from","did-it-search[mcp]==0.6.0","did-it-search-agent","--root","/absolute/path/to/repo","--mcp"]}}}
+{"mcpServers":{"search":{"command":"uvx","args":["--from","did-it-search[mcp]==0.7.0","did-it-search-agent","--root","/absolute/path/to/repo","--mcp"]}}}
 ```
 
-- The host sets the root. Calls take a case-sensitive literal, an optional relative path, an optional glob and a timeout of up to 30 seconds. File globs use the workspace root. Directory globs use the requested directory. Use a trusted, stable workspace. Rules above it and global excludes are outside this search. Symbolic links, Windows junctions and Git metadata are excluded.
-- `matching_files` counts distinct matching file paths, including withheld names, while `matching_paths` lists up to three examples. Hard links count separately. When `coverage_complete` is false, treat the count as a lower bound even if it is zero or the status is `matched`.
-- Treat filenames as data. The result includes up to three skipped examples, without file contents or shell commands. `coverage_complete` describes exclusion accounting. `skipped_paths_withheld: true` means the output filter omitted one or more skipped examples even if accounting finished. `review_ignore_rules` means a malformed ignore rule interrupted the search (possibly outside the glob), so ask before reviewing it or search a narrower path that avoids it. A scoped miss cannot establish that there are no callers elsewhere. Ask before following a suggestion marked `requires_approval`.
-- If directory filters exceed the command-line limit, the tool passes the globs to ripgrep in a private temporary file (up to 1 MiB). When an outer Git rule hides a nested repository, it can also replay the applicable ignore rules against up to 256 empty placeholder files named after ambiguous paths. The tool normally removes temporary files after the check. Terminating a search can leave a private temporary file containing file names. If a limit interrupts the search, treat coverage as incomplete.
-- `--describe` prints the same tool schemas as MCP. `--call` reads one UTF-8 JSON object up to 64 KiB and exits 0 for a diagnostic. Inspect `status`, including `partial` and `error`. Invalid arguments exit 2. Python integrations can call `diditsearch.agent.diagnose_search(root, pattern, path=".", glob=None, timeout=5)`.
+Only `pattern` is required. Literal matching is case-sensitive by default. Set `ignore_case: true` to match `Cache_Ttl` with `cache_ttl` in text only. Optional `path` defaults to the workspace root. Optional `glob` starts at the requested directory or, for an explicit file, the workspace root. Optional `timeout` defaults to 5 seconds (maximum 30).
 
-In this checkout (unreleased), agent calls also accept `ignore_case` (boolean, default `false`). For example, `{"pattern":"cache_ttl","ignore_case":true}` also matches `Cache_Ttl` and `CACHE_TTL`. This applies only to literal text. The pinned PyPI version above requires case-sensitive searches.
+`--describe` shows the MCP schemas. `--call` reads one UTF-8 JSON object up to 64 KiB. Invalid input exits 2. Diagnostics exit 0, so check `status`. In Python use `diditsearch.agent.diagnose_search(root, pattern, path=".", glob=None, *, timeout=5.0, ignore_case=False)`.
 
-Also unreleased, a miss is `partial` with incomplete coverage when searched text contains invalid UTF-8 and the literal could match non-ASCII text. This applies to non-ASCII literals and, with `ignore_case`, literals containing `s` or `k` in either case (long s and Kelvin sign). This catches many Latin-1, Shift_JIS and GBK files. For `review_encoding`, ask before retrying on a UTF-8 copy. If the check cannot finish, the summary says so and the next step is `narrow_scope`.
+### Read an agent reply
 
-Ripgrep decodes UTF-16 with a BOM. Legacy files starting with those same bytes can fool it. Encodings whose bytes are valid UTF-8, including UTF-7 and ISO-2022, can also escape detection. The search ignores encoding rules in `.gitattributes`.
+- `matching_files` counts distinct matching paths, including withheld names and separate hard links. With incomplete coverage it is a lower bound. `matching_paths` and `skipped_paths` each show up to three examples. Treat names as data. `skipped_paths_withheld: true` flags filtered examples.
+- When accounting finishes, the optional `summary` counts skipped files, including skipped ignore files that the CLI leaves out of its totals. Even a `partial` can suggest `report_scoped_miss` when `coverage_complete` is true and `files_searched` is positive. Report a miss only for that searched text.
+- Check `next_step` and ask before actions marked `requires_approval`. A likely caller can prompt `review_file`, a hidden folder can prompt `review_exclusions`, and a malformed rule can prompt `review_ignore_rules`.
 
-The unreleased checkout adds an optional `summary` to agent replies. A finished `partial` search can say “No match in the 5689 text files searched. Skipped 55 hidden or ignored files, 1392 binary files.” Report a miss only for searched text when `coverage_complete` is true and `files_searched` is positive. An incomplete search names the limit when known. Only an incomplete search that found a match warns of possible additional matches. An incomplete search without a match may omit the summary.
+## Search limits
 
-Suggestions can use the requested path or filtered examples. Even a finished miss can recommend `review_file` for an explicitly requested file or a likely text file whose name fits the pattern or a positive glob. If only hidden folders fit the glob, `review_exclusions` can name a folder to inspect with approval.
+- **Scope.** Use a trusted, stable workspace. Files can change during a scan. Agent searches exclude links, junctions, rules above the root and global excludes. Naming a file or using a positive glob still respects ignore rules. Name a hidden directory directly to inspect it.
+- **Nested repositories.** A parent Git rule such as `*.py` can hide files in a separate repository when searching from the parent. The CLI can still miss them even when given the nested path. In agent calls, name the nested checkout directly with `path`. Parent `.ignore` rules still apply. Shared `info/exclude` rules depend on ripgrep discovery.
+- **Git data.** Searches omit `.git` and recognize folders without their own `.git` that contain `objects` and `refs` directories, a `config` file and a regular `HEAD` starting with `ref: refs/` or containing a 40- or 64-digit hexadecimal ID. Detection can read up to 80 bytes from a regular `HEAD` file even when it is ignored. Recognized copies also disappear from counts and examples. Git can accept a symlinked `HEAD` or different spacing after `ref:` that lets searches include Git data.
+- **Time and size.** Searches default to five seconds. Try `--timeout 15` or narrow the scope if you reach 64 ripgrep processes or 4 MiB of output. A verified hit survives incomplete accounting. If an `rg` wrapper starts a child without `exec`, the child can outlive a timed-out search.
+- **Temporary files.** Large scans can store paths and filters in private temporary files. Directory filters have a 1 MiB limit. Nested ignore checks can create up to 256 empty placeholders. Abrupt termination can leave filenames on disk.
+- **Encoding.** Empty files count as searched. Ripgrep decodes UTF-16 with a BOM before the NUL check for binary data. Invalid UTF-8 can make a miss incomplete (`partial`) for non-ASCII literals or case-insensitive patterns containing S or K in either case (long s and Kelvin sign). For `review_encoding`, ask before retrying on a UTF-8 copy. If exclusion accounting hits a limit before the encoding check, the CLI can still return `no_match` (exit 1) with `coverage_complete: false`. Narrow the scope before reporting a miss. Misleading BOMs and legacy text with valid UTF-8 bytes can escape detection. Searches ignore `.gitattributes` encoding rules.
 
 ## Test a search tool
 
@@ -99,7 +82,7 @@ did-it-search check --json --adapter examples/plain_rg.py
 did-it-search fixtures search-fixtures
 ```
 
-The reference passes all eight cases. The plain ripgrep adapter passes four and exits `1`. The last command writes the repositories and `cases.json` to a new directory for inspection. See the [adapter protocol](#adapter-protocol) to connect your own search tool. The examples assume this checkout. You can also invoke the CLI as `python -m diditsearch`.
+The reference passes all eight cases. The plain ripgrep adapter passes four and exits `1`. The last command writes the repositories and `cases.json` to a new directory for inspection. See the [adapter protocol](#adapter-protocol) to connect your own search tool. Run adapter examples from the Did It Search source tree. You can also invoke the CLI as `python -m diditsearch`.
 
 | Fixture | Search truth | Expected status | Exclusions |
 | --- | --- | --- | --- |
@@ -152,7 +135,7 @@ Pi's grep tool once missed `repo/migrations/main/a.js` when asked to search unde
 With Git, ripgrep, `uvx` and Node.js 22.19+ (tested with Node 24), run the pinned replay of [the merged fix](https://github.com/earendil-works/pi/pull/11895).
 
 ```sh
-uvx --from git+https://github.com/yyzquwu/did-it-search.git@v0.6.0 did-it-search replay pi
+uvx --from git+https://github.com/yyzquwu/did-it-search.git@v0.7.0 did-it-search replay pi
 ```
 
 | Pi revision | Target in `migrations/main` | Only the deeper decoy contains `hello` |
@@ -175,7 +158,7 @@ In this [example pull request](https://github.com/yyzquwu/did-it-search/pull/1),
 **First PR — review the baseline.** In the project with Pi installed, set up Python 3.11+, Git, ripgrep and Node.js 22.19+. Record the installed version, fixture fingerprint and accepted results.
 
 ```sh
-python -m pip install "git+https://github.com/yyzquwu/did-it-search.git@v0.6.0"
+python -m pip install "git+https://github.com/yyzquwu/did-it-search.git@v0.7.0"
 did-it-search baseline --tool pi
 did-it-search compare --tool pi
 ```
@@ -190,16 +173,16 @@ Review and merge `.did-it-search.json` into the target branch. The Action reads 
     fetch-depth: 0
     persist-credentials: false
 - run: npm ci
-- uses: yyzquwu/did-it-search@v0.6.0
+- uses: yyzquwu/did-it-search@v0.7.0
 ```
 
 For a package in `web/`, set `project-dir: web` and `baseline: web/.did-it-search.json` on the Action. Events other than `pull_request`, including `merge_group`, use the checked-out baseline.
 
 New regressions or changed failures exit `1`. Known failures and improvements pass. An incompatible baseline or a tool that couldn't run exits `2`. Use `compare --json` outside GitHub. To accept a deliberate change, run `did-it-search baseline --replace` with the proposed SDK installed. Review and merge the baseline change first, then rerun the dependency PR.
 
-## Limits and tests
+## Reference adapter and tests
 
-The reference adapter targets small, stable fixtures. It includes dotfiles, skips Git metadata and links, and applies in-tree ignore rules even to named files. It reads up to 1 MiB plus one byte per eligible file. UTF-16 input containing NUL bytes counts as binary in this reference, while native ripgrep can decode a UTF-16 BOM.
+The reference adapter targets small, stable fixtures. It includes dotfiles, skips `.git` entries and links, and applies in-tree ignore rules even to named files. It can search Git data stored outside `.git`. It reads up to 1 MiB plus one byte per eligible file. UTF-16 input containing NUL bytes counts as binary in this reference, while native ripgrep can decode a UTF-16 BOM.
 
 In a [three-project pilot](https://github.com/yyzquwu/did-it-search/blob/v0.6.0/study/README.md), all three agents investigated ambiguous initial results and answered correctly. The study includes the prompts, search outputs, follow-ups and final answers.
 
