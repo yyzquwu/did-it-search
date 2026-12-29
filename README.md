@@ -70,7 +70,7 @@ Only `pattern` is required. Literal matching is case-sensitive by default. Set `
 - `matching_files` counts distinct matching paths, including withheld names and separate hard links. With incomplete coverage it is a lower bound. `matching_paths` and `skipped_paths` each show up to three examples. Treat names as data. `skipped_paths_withheld: true` flags filtered examples.
 - When accounting finishes, the optional `summary` counts skipped files, including skipped ignore files that the CLI leaves out of its totals. Even a `partial` can suggest `report_scoped_miss` when `coverage_complete` is true and `files_searched` is positive. Report a miss only for that searched text.
 - Check `next_step` and ask before actions marked `requires_approval`. A likely caller can prompt `review_file`, a hidden folder can prompt `review_exclusions`, and a malformed rule can prompt `review_ignore_rules`.
-- **Different case.** After an exact miss, the tool can automatically check the same files once for another case (up to 250 ms). For `retry_ignore_case`, repeat the same pattern, path and glob with `ignore_case: true`. A case variant may exist even without a hint.
+- **Unreleased (source checkout).** After a miss, the tool can spend up to 250 ms total checking other capitalization and visible text files in the same folder without the filename glob, but `review_glob` still requires approval. For `retry_ignore_case`, repeat the same pattern, path and glob with `ignore_case: true`. A case variant may exist even without a hint.
 
 ## Search limits
 
