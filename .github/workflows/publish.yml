@@ -102,7 +102,15 @@ jobs:
   smoke:
     needs: publish
     runs-on: ubuntu-latest
+    env:
+      UV_DEFAULT_INDEX: https://pypi.org/simple
     steps:
+      - name: Prepare smoke tools
+        shell: bash
+        run: |
+          python3 -m venv "$RUNNER_TEMP/smoke"
+          "$RUNNER_TEMP/smoke/bin/pip" install uv==0.13.9 'mcp>=1.26,<2'
+
       - name: Verify both distributions on PyPI
         timeout-minutes: 5
         shell: bash
@@ -114,6 +122,7 @@ jobs:
           import json
           import os
           import re
+          import subprocess
           from http.client import IncompleteRead
           from time import monotonic, sleep
           from urllib.error import HTTPError, URLError
@@ -173,18 +182,42 @@ jobs:
                    "urls", "digests", "application/json")
           wait_for("https://pypi.org/simple/did-it-search/",
                    "files", "hashes", "application/vnd.pypi.simple.v1+json")
+
+          # Different replicas can serve each request. Warm each tool environment once.
+          uvx = os.path.join(os.environ["RUNNER_TEMP"], "smoke", "bin", "uvx")
+          for package in ("did-it-search", "did-it-search[mcp]"):
+              spec = f"{package}=={version}"
+              timeout = f"Timed out waiting for uvx to resolve {spec}"
+              while (remaining := deadline - monotonic()) > 0:
+                  try:
+                      result = subprocess.run(
+                          [uvx, "--refresh", "--from", spec, "did-it-search", "--version"],
+                          capture_output=True, text=True, timeout=remaining,
+                      )
+                  except subprocess.TimeoutExpired:
+                      raise SystemExit(timeout)
+                  if result.returncode == 0:
+                      if result.stdout.strip() != f"did-it-search {version}":
+                          raise SystemExit(f"Unexpected version for {spec}: {result.stdout!r}")
+                      break
+                  error = " ".join(result.stderr.split())
+                  # A server that is behind may not list the version, or not even the project.
+                  if not re.search(r"(there is no version of|did-it-search was not found in the package registry"
+                                   r" and you require) " + re.escape(spec) + r"(?=[\s,]|$)", error):
+                      raise SystemExit(f"uvx failed for {spec}: {result.stderr}")
+                  print(f"Waiting for uvx to resolve {spec}")
+                  sleep(min(5, max(0, deadline - monotonic())))
+              if monotonic() >= deadline:
+                  raise SystemExit(timeout)
           PY
       - name: Try the public install in a fresh project
         shell: bash
         run: |
           command -v rg || (sudo apt-get update && sudo apt-get install -y ripgrep)
-          python3 -m venv "$RUNNER_TEMP/smoke"
-          "$RUNNER_TEMP/smoke/bin/pip" install uv==0.13.9
           uvx="$RUNNER_TEMP/smoke/bin/uvx"
-          export UV_DEFAULT_INDEX=https://pypi.org/simple
+          export UV_OFFLINE=1
           mkdir sample && cd sample
           echo 'load_settings()' > app.py
-          test "$("$uvx" --from did-it-search==0.10.0 did-it-search --version)" = 'did-it-search 0.10.0'
           code=0
           "$uvx" --from did-it-search==0.10.0 did-it-search explain load_settings . --glob '*.rs' --json > "$RUNNER_TEMP/miss.json" || code=$?
           test "$code" -eq 1
@@ -219,7 +252,6 @@ jobs:
             jq -se 'length == 1 and (.[0] | .status == "matched" and .matching_files == 1
               and .matching_paths == ["app.py"] and .next_step.action == "report_match")'
 
-          "$RUNNER_TEMP/smoke/bin/pip" install 'mcp>=1.26,<2'
           "$RUNNER_TEMP/smoke/bin/python" - "$uvx" <<'PY'
           import asyncio
           import sys
@@ -230,7 +262,7 @@ jobs:
           async def smoke():
               server = StdioServerParameters(
                   command=sys.argv[1],
-                  args=["--from", "did-it-search[mcp]==0.10.0", "did-it-search-agent", "--root", ".", "--mcp"],
+                  args=["--offline", "--from", "did-it-search[mcp]==0.10.0", "did-it-search-agent", "--root", ".", "--mcp"],
               )
               async with stdio_client(server) as streams, ClientSession(*streams) as client:
                   info = await client.initialize()
