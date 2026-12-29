@@ -160,7 +160,12 @@ class AgentTests(unittest.TestCase):
                         self.assertTrue(result["coverage_complete"])
                         self.assertNotIn("private-admin", json.dumps(result))
                         self.assertNotIn("/src/*.py", json.dumps(result))
-                        self.assertEqual(explain("needle", self.root / path, glob)["files_searched"], 2 if glob else count)
+                        if glob:
+                            with patch("diditsearch.explain._shared_exclude") as lookup:
+                                explain("needle", self.root / path, glob)
+                                lookup.assert_not_called()
+                        else:
+                            self.assertEqual(explain("needle", self.root / path)["files_searched"], count)
 
     @unittest.skipUnless(shutil.which("git"), "Git is unavailable")
     def test_git_metadata_outside_dot_git(self):
