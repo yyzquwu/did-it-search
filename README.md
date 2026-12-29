@@ -28,7 +28,9 @@ Replace `load_settings` with a case-sensitive literal. A directory glob starts a
 
 Use `--json` for automation. An unknown `files_searched` is `null`. Inspect up to three `skipped_paths` and decide whether to run the suggested `follow_up_argv`. A directory can represent many skipped files. Suggested commands run plain ripgrep and can include Git data that `explain` excludes.
 
-After a directory search with complete coverage, `explain` can suggest checking one hidden or ignored file if it was the only skip or its path is the only shown example containing the literal with a letter or digit. The suggested command uses `rg -l` to print only the filename on a match. If you named the file directly or retry without a glob that selected no files, the command can print matching lines. When there is no suggestion, `follow_up_argv` is `null`.
+After a directory search with complete coverage, `explain` can suggest checking one hidden or ignored file if it was the only skip or its path is the only shown example containing the literal with a letter or digit. The suggested command uses `rg -l` to print only the filename on a match. If you named the file directly, the command can print matching lines. When there is no suggestion, `follow_up_argv` is `null`.
+
+In this checkout, a directory search that selects no files can suggest retrying without the glob. The retry lists only matching filenames. If the examples show hidden or ignored candidates, `explain` points to them instead.
 
 | `explain` result | Exit | How I read it |
 | --- | ---: | --- |

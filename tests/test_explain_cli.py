@@ -59,13 +59,39 @@ class ExplainCliTests(unittest.TestCase):
         self.assertEqual((report["status"], report["files_searched"]), ("no_files", 0))
         follow_up = report["follow_up_argv"]
         self.assertEqual(follow_up, [_rg_path(),
-                                     "--no-config", "-n", "-F", "--", *args[:2]])
+                                     "--no-config", "-l", "-F", "--", *args[:2]])
         rerun = subprocess.run(follow_up, cwd=ROOT, capture_output=True, timeout=20)
         self.assertEqual((rerun.returncode, rerun.stderr), (0, b""))
         self.assertIn(b"pi_adapter.mjs", rerun.stdout)
         hit = self.run_cli(*args[:2], "--json")
         self.assertEqual((hit.returncode, hit.stderr), (0, b""))
         self.assertEqual(json.loads(hit.stdout)["status"], "matched")
+
+    def test_glob_with_hidden_candidate_does_not_broaden_the_search(self):
+        with TemporaryDirectory() as tmp:
+            Path(tmp, ".folder").mkdir()
+            Path(tmp, ".folder/a.py").write_bytes(b"hit")
+            Path(tmp, "public.txt").write_bytes(b"hit synthetic")
+            args = ("hit", ".", "--glob", "*.py")
+            run = self.run_cli(*args, "--json", cwd=tmp)
+            report = json.loads(run.stdout)
+            self.assertEqual((run.returncode, report["status"], report["files_searched"]), (1, "no_files", 0))
+            self.assertEqual(report["skipped_paths"], [
+                dict(path=".folder", kind="hidden", is_dir=True, rule=None)])
+            self.assertIsNone(report["follow_up_argv"])
+            human = self.run_cli(*args, cwd=tmp)
+            self.assertIn(b"Skipped: .folder/ (hidden)", human.stdout)
+            self.assertIn(b"may contain the match", human.stdout)
+            self.assertNotIn(b"without the glob", human.stdout)
+
+    def test_glob_retry_for_an_explicit_file_keeps_line_output(self):
+        with TemporaryDirectory() as tmp:
+            Path(tmp, "public.txt").write_bytes(b"hit synthetic\n")
+            run = self.run_cli("hit", "public.txt", "--glob", "*.py", "--json", cwd=tmp)
+            argv = json.loads(run.stdout)["follow_up_argv"]
+            self.assertEqual(argv[1:], ["--no-config", "-n", "-F", "--", "hit", "public.txt"])
+            retry = subprocess.run(argv, cwd=tmp, capture_output=True, timeout=20, check=True)
+            self.assertEqual(retry.stdout.splitlines(), [b"1:hit synthetic"])
 
     def test_json_follow_up_keeps_the_executable_used_for_the_search(self):
         exe = _rg_path()
@@ -93,7 +119,7 @@ class ExplainCliTests(unittest.TestCase):
             command = run.stdout.decode().splitlines()[-1].strip()
             follow_up = self.run_shell(command, tmp)
             self.assertEqual((follow_up.returncode, follow_up.stderr), (0, b""))
-            self.assertIn(b"match.txt:1:" + pattern.encode(), follow_up.stdout)
+            self.assertEqual(follow_up.stdout.decode().splitlines(), [str(Path(name, "match.txt"))])
             structured = self.run_cli("--json", *args, cwd=tmp)
             argv = json.loads(structured.stdout)["follow_up_argv"]
             self.assertEqual(argv[-3:], ["--", pattern, name])
@@ -101,15 +127,32 @@ class ExplainCliTests(unittest.TestCase):
             self.assertEqual((direct.returncode, direct.stdout, direct.stderr),
                              (0, follow_up.stdout, b""))
 
-    def test_follow_up_treats_lone_dash_as_a_filename(self):
-        out = StringIO()
+    def test_no_glob_retry_for_vanished_target(self):
         report = dict(status="no_files", detail="Glob selected no files.", files_searched=0)
-        with patch("diditsearch.explain_cli._explain", return_value=report), redirect_stdout(out):
-            self.assertEqual(main(["explain", "--json", "--glob=*.rs", "--", "-needle", "-"]), 1)
-        argv = json.loads(out.getvalue())["follow_up_argv"]
-        self.assertEqual(argv[-3:], ["--", "-needle", "./-"])
+        with TemporaryDirectory() as tmp:
+            target = Path(tmp, "gone")
+            target.mkdir()
+            target.rmdir()
+            with patch("diditsearch.explain_cli._explain", return_value=report), redirect_stdout(StringIO()) as out:
+                self.assertEqual(main(["explain", "--json", "--glob=*.rs", "hit", str(target)]), 1)
+            self.assertEqual(json.loads(out.getvalue()), dict(report, follow_up_argv=None))
+
+    def test_no_glob_retry_on_stat_error(self):
+        report = dict(status="no_files", detail="Glob selected no files.", files_searched=0)
+        with (patch("diditsearch.explain_cli._explain", return_value=report),
+              patch("diditsearch.explain_cli._rg_path", return_value="rg"),
+              patch.object(Path, "stat", side_effect=PermissionError("denied")),
+              redirect_stdout(StringIO()) as out):
+            self.assertEqual(main(["explain", "--json", "--glob=*.rs", "hit", "."]), 1)
+        self.assertEqual(json.loads(out.getvalue()), dict(report, follow_up_argv=None))
+
+    def test_follow_up_treats_lone_dash_as_a_filename(self):
         with TemporaryDirectory() as tmp:
             Path(tmp, "-").write_text("-needle\n", encoding="utf-8")
+            result = self.run_cli("--json", "--glob=*.rs", "--", "-needle", "-", cwd=tmp)
+            self.assertEqual(result.returncode, 1)
+            argv = json.loads(result.stdout)["follow_up_argv"]
+            self.assertEqual(argv[-3:], ["--", "-needle", "./-"])
             run = subprocess.run(argv, input=b"", cwd=tmp, capture_output=True, timeout=20)
             self.assertEqual((run.returncode, run.stdout.splitlines()), (0, [b"1:-needle"]))
 
