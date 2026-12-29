@@ -43,7 +43,8 @@ def _in_git(path):
                for part in path.parts)
 
 
-def _skipped_file(path, entries):
+def _skipped_file(path, pattern, report, skipped_count):
+    entries = report.get("skipped_paths", ())
     if not entries:
         return None
     req = Path(path)
@@ -54,69 +55,87 @@ def _skipped_file(path, entries):
     if _in_git(target):
         return None
     directory = target.is_dir()
-    for entry in entries:
-        rel = Path(entry["path"])
-        if (entry["kind"] not in {"ignored", "hidden"} or entry["is_dir"] or rel.anchor
-                or not rel.parts or ".." in rel.parts or rel.name in {".gitignore", ".ignore", ".rgignore"}
-                or (not directory and rel != Path(target.name))):
-            continue
-        candidate = (req if directory else req.parent) / rel
-        if _in_git(candidate.absolute()):
-            continue
-        try:
-            actual = _path(candidate)
-            if not _in_git(actual) and actual.is_file():
-                return candidate.as_posix()
-        except (OSError, ValueError):
-            continue
+    if directory and not report.get("coverage_complete"):
+        return None
+    if directory and skipped_count != 1:
+        if not any(char.isalnum() for char in pattern):
+            return None
+        entries = [entry for entry in entries if pattern in entry["path"]]
+        if len(entries) != 1:
+            return None
+    entry = entries[0]
+    rel = Path(entry["path"])
+    if (entry["kind"] not in {"ignored", "hidden"} or entry["is_dir"] or rel.anchor
+            or not rel.parts or ".." in rel.parts or rel.name in {".gitignore", ".ignore", ".rgignore"}
+            or (not directory and rel != Path(target.name))):
+        return None
+    candidate = (req if directory else req.parent) / rel
+    if _in_git(candidate.absolute()):
+        return None
+    try:
+        actual = _path(candidate)
+        if not _in_git(actual) and actual.is_file():
+            return candidate.as_posix(), directory
+    except (OSError, ValueError):
+        return None
     return None
 
 
 def _diagnose(pattern, path, glob=None, *, timeout=5.0, executable):
-    report = _explain(pattern, path, glob, timeout=timeout, executable=executable)
+    counts = {}
+    report = _explain(pattern, path, glob, timeout=timeout, executable=executable, cli_counts=counts)
+    skipped_count = sum(counts.values())
     status = report["status"]
     follow_up = None
-    flags = ["-n", "-F", *(["--multiline"] if "\n" in pattern else [])]
+    flags = ["-F", *(["--multiline"] if "\n" in pattern else [])]
     if executable and status in {"partial", "no_match", "no_files"}:
         if status == "no_files" and glob is not None and not _in_git(Path(path).absolute()):
-            follow_up = [executable, "--no-config", *flags, "--", pattern, "./-" if path == "-" else path]
-        elif target := _skipped_file(path, report.get("skipped_paths", ())):
+            follow_up = [executable, "--no-config", "-n", *flags, "--", pattern, "./-" if path == "-" else path]
+        elif candidate := _skipped_file(path, pattern, report, skipped_count):
+            target, directory = candidate
+            output = ["-l"] if directory else ["-H", "-n"]
             follow_up = [executable, "--no-config", "--no-follow", "--max-depth", "0",
-                         "-H", *flags, "--", pattern, "./-" if target == "-" else target]
-    return {**report, "follow_up_argv": follow_up}
+                         *output, *flags, "--", pattern, "./-" if target == "-" else target]
+    return {**report, "follow_up_argv": follow_up}, skipped_count
 
 
 def _safe(value):
     return "".join(c if c.isprintable() else ascii(c)[1:-1] for c in value)
 
 
-def _render(report, stream, *, without_glob=False, display_exe=None):
+def _render(report, stream, *, skipped_count, without_glob=False, display_exe=None):
     print(f"{report['status']}: {_safe(report['detail'])}", file=stream)
     count = report["files_searched"]
     if count is not None:
         print(f"{count} {'file' if count == 1 else 'files'} searched.", file=stream)
-    for entry in report.get("skipped_paths", ()):
+    examples = report.get("skipped_paths", ())
+    if examples and skipped_count > len(examples):
+        print("Skipped examples:", file=stream)
+    for entry in examples:
         suffix = "/" if entry["is_dir"] else ""
         kind = "excluded by the glob" if entry["kind"] == "excluded" else entry["kind"]
         print(f"Skipped: {_safe(entry['path'])}{suffix} ({_safe(kind)})", file=stream)
         if rule := entry["rule"]:
             print(f"  Rule: {_safe(rule['source'])}:{rule['line']}  {_safe(rule['pattern'])}", file=stream)
     if argv := report["follow_up_argv"]:
+        filename_only = "-l" in argv[1:argv.index("--")]
         if all(arg.isprintable() for arg in argv):
             print("To try ripgrep without the glob, run" if without_glob
+                  else "To print only the filename if the text matches, run" if filename_only
                   else "To check only that file, run", file=stream)
             print(f"  {_shell_command([display_exe or argv[0], *argv[1:]])}", file=stream)
         else:
             print("Use --json for the exact arguments to try the same search without the glob." if without_glob
+                  else "Use --json for the exact arguments to print only the filename on a match." if filename_only
                   else "Use --json for the exact arguments to check only that file.", file=stream)
 
 
 def explain_cmd(args):
-    report = _diagnose(args.pattern, args.path, args.glob, timeout=args.timeout, executable=_rg_path())
+    report, skipped_count = _diagnose(args.pattern, args.path, args.glob, timeout=args.timeout, executable=_rg_path())
     code = _EXIT[report["status"]]
     if args.json:
         print(json.dumps(report, allow_nan=False))
     else:
-        _render(report, sys.stderr if code == 2 else sys.stdout,
+        _render(report, sys.stderr if code == 2 else sys.stdout, skipped_count=skipped_count,
                 without_glob=args.glob is not None and report["status"] == "no_files")
     return code
