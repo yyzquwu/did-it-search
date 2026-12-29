@@ -120,22 +120,26 @@ class _Ripgrep:
         self.command = (os.path.abspath(executable), "--no-config", "--no-follow", "--threads=1")
 
     def in_metadata(self, directory):
-        # A checkout inside a bare repository starts a new source tree.
-        if directory in self.metadata:
-            return self.metadata[directory]
-        paths = (directory,) if directory.parent in self.metadata else (directory, *directory.parents)
-        for path in reversed(paths):
-            if path in self.metadata:
-                continue
+        # Cache each directory across listings. A checkout inside a bare
+        # repository starts a new source tree, even below a metadata folder.
+        pending = []
+        while directory not in self.metadata:
             self.remaining()
-            inside = self.metadata.get(path.parent, False)
+            pending.append(directory)
+            parent = os.path.dirname(directory)
+            if directory == parent:
+                break
+            directory = parent
+        inside = self.metadata.get(directory, False)
+        for path in reversed(pending):
             if inside:
-                inside = not (path / ".git").exists()
-            elif (path / "HEAD").is_file():
-                inside = ((path / "commondir").is_file() and (path / "gitdir").is_file()
-                          or (path / "objects").is_dir() and (path / "refs").is_dir() and (path / "config").is_file())
+                inside = not os.path.exists(os.path.join(path, ".git"))
+            elif os.path.isfile(os.path.join(path, "HEAD")):
+                root = Path(path)
+                inside = ((root / "commondir").is_file() and (root / "gitdir").is_file()
+                          or (root / "objects").is_dir() and (root / "refs").is_dir() and (root / "config").is_file())
             self.metadata[path] = inside
-        return self.metadata[directory]
+        return inside
 
     def remaining(self):
         remaining = self.deadline - time.monotonic()
@@ -303,8 +307,8 @@ def _files(rg, cwd, *args, paths=(".",)):
         ):
             raise _IgnoreParseError(message)
         raise _Incomplete(message)
-    files = (cwd / name for name in _names(out))
-    return {p for p in files if not rg.in_metadata(p.parent)}
+    files = (cwd / name for name in os.fsdecode(bytes(out)).split("\0") if name)
+    return {p for p in files if not rg.in_metadata(os.path.dirname(p))}
 
 
 def _selected(rg, target, directory, glob, workspace=None):
@@ -334,9 +338,9 @@ def _workspace_walk(rg, root, target, hidden, glob=None, candidates=None):
     if parts and glob and not glob.startswith("#"):
         prefix = "/" + "/".join(map(_literal_glob, parts)) + "/"
         if glob.startswith("!"):
-            glob = "!" + prefix + ("" if "/" in glob.removesuffix("/") else "**/") + glob[1:].removeprefix("/")
+            glob = "!" + prefix + ("" if "/" in glob.removesuffix("/") else "**/") + glob[1:]
         elif "/" in glob:
-            glob = prefix + glob.removeprefix("/")
+            glob = prefix + glob
     if glob:
         opts = ("--glob", glob, *opts)
 
@@ -680,25 +684,25 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         root = _walk_root(base, workspace)
         glob_args = ("--glob", glob) if glob is not None else ()
         explicit = not directory or bool(glob and not glob.startswith(("!", "#") if workspace else "!"))
-        outer = None
-        if (root / ".git").exists():
-            rg.metadata[root] = False
-            outer = next((p for p in reversed(root.parents)
-                          if workspace is None or p.is_relative_to(workspace)
-                          if (p / ".ignore").is_file() or (p / ".rgignore").is_file()), None)
-            if outer is None and (exclude := _shared_exclude(root)):
-                rg.shared[root] = exclude
         scope = set()
         if not directory:
             scope = _selected(rg, target, False, glob, workspace)
-        elif explicit and (workspace is not None or rg.shared):
+        elif workspace is not None and explicit:
             # A quiet name-only probe can prove a glob empty without printing
             # every unrelated filename. Include hidden and ignored candidates.
             code, _, err = rg.run(target, *_LIST, "--quiet", "--no-ignore", "--hidden", *glob_args,
                                  *_METADATA, "--", ".")
             if code == 1 and not err:
                 return _result("no_files", "No files were selected by the requested scope.", 0, coverage_complete=True)
-        if not directory and rg.in_metadata(base):
+        outer = None
+        if (root / ".git").exists():
+            rg.metadata[str(root)] = False
+            outer = next((p for p in reversed(root.parents)
+                          if workspace is None or p.is_relative_to(workspace)
+                          if (p / ".ignore").is_file() or (p / ".rgignore").is_file()), None)
+            if outer is None and (workspace is not None or glob is None) and (exclude := _shared_exclude(root)):
+                rg.shared[root] = exclude
+        if not directory and rg.in_metadata(str(base)):
             return _result("no_files", "Git metadata is outside the search scope.", 0, coverage_complete=True)
         if directory and workspace is None and not rg.shared:
             scope = _files(rg, target, "--no-require-git", *glob_args)

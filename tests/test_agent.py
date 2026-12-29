@@ -28,13 +28,18 @@ class SharedExcludeTests(unittest.TestCase):
         self.global_file.parent.mkdir()
         self.enterContext(patch.dict(os.environ, HOME=str(base), USERPROFILE=str(base), XDG_CONFIG_HOME=str(base)))
 
-    def test_cli_anchored_globs_in_shared_subfolder(self):
-        self.exclude.write_text("*.tmp\n")
+    def test_cli_globs_use_normal_discovery_in_shared_subfolder(self):
+        self.exclude.write_text("/src/hit.txt\n")
         src = self.tree / "src"
         src.mkdir()
         (self.tree / "hit.txt").rename(src / "hit.txt")
         self.assertEqual(explain("needle", src, "!/hit.txt")["status"], "no_files")
         self.assertEqual(explain("needle", src, "/hit.txt")["status"], "matched")
+        self.assertEqual(explain("needle", src, "*.txt")["status"], "matched")
+        self.assertEqual(diagnose_search(self.tree, "needle", "src", "*.txt")["matching_files"], 0)
+        (src / "nested").mkdir()
+        (src / "hit.txt").rename(src / "nested/hit.txt")
+        self.assertEqual(explain("needle", src, "!/")["status"], "matched")
 
     def test_cli_empty_glob_before_shared_listing_limit(self):
         self.exclude.write_text("*.tmp\n")
@@ -155,7 +160,7 @@ class AgentTests(unittest.TestCase):
                         self.assertTrue(result["coverage_complete"])
                         self.assertNotIn("private-admin", json.dumps(result))
                         self.assertNotIn("/src/*.py", json.dumps(result))
-                        self.assertEqual(explain("needle", self.root / path, glob)["files_searched"], count)
+                        self.assertEqual(explain("needle", self.root / path, glob)["files_searched"], 2 if glob else count)
 
     @unittest.skipUnless(shutil.which("git"), "Git is unavailable")
     def test_git_metadata_outside_dot_git(self):
