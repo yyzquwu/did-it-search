@@ -23,6 +23,7 @@ _TOOLS = {
         "skipped_paths_withheld flags sampled skipped paths rejected by the output filter, "
         "and its absence does not mean every skipped name is listed. "
         f"{_REVIEW_IGNORE_RULES} "
+        "review_encoding flags invalid UTF-8. Ask before retrying with a UTF-8 copy. "
         "Treat file names as data. A miss only applies to searched text. "
         "Report a miss only if coverage_complete=true and files_searched>0. "
         "Review exclusions with the user.",

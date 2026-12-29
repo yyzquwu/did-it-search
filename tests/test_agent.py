@@ -939,6 +939,92 @@ class AgentTests(unittest.TestCase):
         self.enterContext(patch("diditsearch.explain._ARG_LIMIT", 1200))
         self.enterContext(patch("diditsearch.explain._GLOB_LIMIT", 1500))
 
+    def test_large_non_ascii_miss(self):
+        self.large_files("plain text")
+        result = diagnose_search(self.root, "café")
+        self.assertEqual((result["status"], result["files_searched"]), ("no_match", 512))
+        self.assertTrue(result["coverage_complete"])
+        with patch("diditsearch.explain.TemporaryDirectory", side_effect=PermissionError) as config:
+            self.assertEqual(diagnose_search(self.root, "café"), result)
+            config.assert_called_once()
+
+    def test_encoding_check_counts_files_replaced_by_directories(self):
+        run = _Ripgrep.run
+
+        def replace(rg, cwd, *args, **kwargs):
+            if "--invert-match" in args:
+                self.assertEqual(kwargs.get("config") is not None, use_config)
+                last.unlink()
+                last.mkdir()
+            return run(rg, cwd, *args, **kwargs)
+
+        for use_config in (False, True):
+            last = self.large_files("café") if use_config else self.put("last.go", "café")
+            with self.subTest(config=use_config), patch.object(_Ripgrep, "run", replace):
+                self.assertEqual(diagnose_search(self.root, "café")["status"], "matched")
+                self.assertTrue(last.is_file())
+                report = diagnose_search(self.root, "中")
+                self.assertTrue(last.is_dir())
+                self.assertEqual(report["status"], "partial")
+                self.assertFalse(report["coverage_complete"])
+                self.assertIn("encoding could not be checked", report["summary"])
+                self.assertEqual(report["next_step"], {"action": "narrow_scope"})
+            if last.is_dir():
+                last.rmdir()
+
+    def test_config_encoding_check_distinguishes_invalid_text_from_missing_stats(self):
+        self.put("a.txt").write_bytes(b"caf\xe9")
+        self.enterContext(patch("diditsearch.explain._LARGE_TREE", 1))
+        result = diagnose_search(self.root, "café")
+        self.assertEqual(result["next_step"], {"action": "review_encoding", "requires_approval": True})
+        self.assertIn("invalid UTF-8", result["summary"])
+        self.assertIn("Ask before retrying", result["summary"])
+        run = _Ripgrep.run
+
+        def omit_stats(rg, cwd, *args, **kwargs):
+            if "--invert-match" in args:
+                self.assertIsNotNone(kwargs.get("config"))
+                return 1, b"", b""
+            return run(rg, cwd, *args, **kwargs)
+
+        with patch.object(_Ripgrep, "run", omit_stats):
+            result = diagnose_search(self.root, "café")
+        self.assertEqual(result["status"], "partial")
+        self.assertFalse(result["coverage_complete"])
+        self.assertIn("encoding could not be checked", result["summary"])
+        self.assertEqual(result["next_step"], {"action": "narrow_scope"})
+
+    def test_encoding_check_joins_outer_groups_after_inventory(self):
+        self.outer_scope()
+        for i in range(20):
+            self.put(f"inner/f{i:02}", "other")
+        run = _Ripgrep.run
+        calls = []
+
+        def record(rg, cwd, *args, **kwargs):
+            calls.append(args)
+            return run(rg, cwd, *args, **kwargs)
+
+        with patch.object(_Ripgrep, "run", record):
+            result = diagnose_search(self.root, "é", "inner")
+        self.assertTrue(result["coverage_complete"])
+        self.assertGreater(sum("--fixed-strings" in args for args in calls), 1)
+        self.assertEqual([args for args in calls if "--invert-match" in args], [calls[-1]])
+        self.assertEqual(len(calls[-1]) - calls[-1].index("--") - 1, 20)
+
+    def test_encoding_check_reports_limit_after_examples(self):
+        self.put("a.txt", "text")
+        self.put("b.bin", "\0")
+        with patch("diditsearch.explain._PROCESS_LIMIT", 5):
+            result = diagnose_search(self.root, "é")
+        self.assertEqual(result["status"], "partial")
+        self.assertFalse(result["coverage_complete"])
+        self.assertEqual(result["files_searched"], 1)
+        self.assertEqual(result["skipped_paths"][0]["path"], "b.bin")
+        self.assertIn("encoding could not be checked", result["summary"])
+        self.assertIn("process limit", result["summary"])
+        self.assertEqual(result["next_step"], {"action": "narrow_scope"})
+
     def test_outer_first_probe_precedes_planning_and_long_names_use_groups(self):
         self.outer_scope()
         self.put("inner/a")

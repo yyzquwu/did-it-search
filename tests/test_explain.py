@@ -8,6 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from diditsearch.agent import diagnose_search
 from diditsearch.explain import _rg_path, explain
 
 
@@ -38,6 +39,69 @@ class ExplainTests(unittest.TestCase):
     @staticmethod
     def skip(path, kind, is_dir=False, rule=None):
         return dict(path=path, kind=kind, is_dir=is_dir, rule=rule)
+
+    def test_invalid_utf8_only_qualifies_encoding_sensitive_misses(self):
+        for codec, word in [("latin1", "café"), ("cp1252", "€"), ("shift_jis", "日本"), ("gbk", "中文")]:
+            with self.subTest(codec=codec):
+                self.put("a.txt", ("Test " + word).encode(codec))
+                report = self.report("partial", 1, word)
+                self.assertFalse(report["coverage_complete"])
+                self.assertIn("UTF-8", report["detail"])
+                self.assertTrue(self.report("no_match", 1, "absent")["coverage_complete"])
+                self.check("matched", 1, "Test")
+                for query in (word, "absent", "KEY"):
+                    result = diagnose_search(self.root, query, ignore_case=True)
+                    self.assertEqual(result["status"], "partial")
+                    self.assertFalse(result["coverage_complete"])
+                    self.assertIn("invalid UTF-8", result["summary"])
+                    self.assertEqual(result["next_step"], {"action": "review_encoding", "requires_approval": True})
+                result = diagnose_search(self.root, "find", ignore_case=True)
+                self.assertEqual(result["status"], "no_match")
+                self.assertTrue(result["coverage_complete"])
+
+    def test_invalid_lines_and_binary_exclusions(self):
+        self.put("a.txt", b"")
+        self.put("b.txt", b"ok\r\n" + b"x" * 100000 + "€".encode())
+        self.put("le.txt", b"\xff\xfe" + "café".encode("utf-16le"))
+        self.put("be.txt", b"\xfe\xff" + "café".encode("utf-16be"))
+        self.assertTrue(self.report("no_match", 4, "中")["coverage_complete"])
+        self.put("data.bin", b"\x80\x00")
+        report = self.report("partial", 4, "中")
+        self.assertTrue(report["coverage_complete"])
+        self.assertEqual(report["skipped_paths"], [self.skip("data.bin", "binary")])
+        for bad in (b"\xc0\x80", b"\xed\xa0\x80", b"\xf4\x90\x80\x80", b"\xe2\x82"):
+            with self.subTest(bad=bad):
+                self.put("a.txt", b"ok\r\n" + b"x" * 100000 + bad)
+                self.assertFalse(self.report("partial", 4, "中")["coverage_complete"])
+                self.assertTrue(self.report("matched", 4, "café")["coverage_complete"])
+
+    def test_encoding_check_only_covers_searched_text(self):
+        self.put(".gitignore", b"ignored.txt\n")
+        self.put("ignored.txt", b"\xff")
+        self.put("other.dat", b"\xff")
+        self.put("a.txt", b"ok")
+        self.assertTrue(self.report("partial", 1, "é", glob="*.txt")["coverage_complete"])
+        self.put("a.txt", b"\xff")
+        with patch("diditsearch.explain._PROCESS_LIMIT", 2):
+            report = explain("é", self.root)
+        self.assertEqual(report["status"], "partial")
+        self.assertFalse(report["coverage_complete"])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX command-line batches")
+    def test_long_paths_leave_room_for_validation_and_exclusion_counts(self):
+        for i in range(100):
+            self.put(f"{i:03}" + "x" * 165, b"ok")
+        with patch("diditsearch.explain._ARG_LIMIT", 1200), patch("diditsearch.explain._PROCESS_LIMIT", 45):
+            self.assertTrue(self.report("no_match", 100, "é")["coverage_complete"])
+
+    def test_validation_never_spends_the_literal_search_budget(self):
+        path = self.put("a.txt", b"\xff" + "café".encode())
+        with patch("diditsearch.explain._PROCESS_LIMIT", 3):
+            self.assertEqual(explain("café", path)["status"], "matched")
+            miss = explain("中", path)
+            self.assertEqual(miss["status"], "partial")
+            self.assertFalse(miss["coverage_complete"])
+            self.assertIn("process limit", miss["detail"])
 
     def test_literal_case_and_exact_count(self):
         self.put("plain.txt", b"-needle[.]\nsecond\n")

@@ -3,7 +3,7 @@
 import os
 from pathlib import PurePath
 
-from .explain import _explain, _Matches, _path, _rg_path
+from .explain import _explain, _INVALID_UTF8, _Matches, _path, _rg_path
 
 
 def _relative(name):
@@ -36,6 +36,10 @@ def _scope(root, path):
 
 
 def _summary(report, matches):
+    if matches.encoding_note == _INVALID_UTF8:
+        return "Some searched text is invalid UTF-8. Ask before retrying with a UTF-8 copy."
+    if matches.encoding_note:
+        return matches.encoding_note
     if not report["coverage_complete"]:
         warning = "There may be more matches." if report["status"] == "matched" else ""
         return " ".join(filter(None, (warning, matches.limit)))
@@ -52,7 +56,7 @@ def _summary(report, matches):
     return message + (" Skipped " + ", ".join(counts) + "." if counts else "")
 
 
-def _next(report, path, glob, skipped, ignore_parse_error, pattern):
+def _next(report, path, glob, skipped, matches, pattern):
     status = report["status"]
     if status == "matched":
         return {"action": "report_match"}
@@ -62,7 +66,9 @@ def _next(report, path, glob, skipped, ignore_parse_error, pattern):
         action = {"Invalid ripgrep glob.": "check_glob",
                   "ripgrep (rg) must be available on PATH.": "check_ripgrep"}
         return {"action": action.get(report["detail"], "check_search")}
-    if ignore_parse_error:
+    if matches.encoding_note == _INVALID_UTF8:
+        return {"action": "review_encoding", "requires_approval": True}
+    if matches.ignore_parse_error:
         return {"action": "review_ignore_rules", "requires_approval": True}
     if not report["coverage_complete"]:
         return {"action": "narrow_scope"}
@@ -132,7 +138,7 @@ def diagnose_search(root, pattern, path=".", glob=None, *, timeout=5.0, ignore_c
         "schema_version": 1, "status": report["status"], "coverage_complete": report["coverage_complete"],
         "files_searched": report["files_searched"], "skipped_paths": skipped,
         "matching_files": matches.count, "matching_paths": [p for p in hits if len(p) <= 1024 and _relative(p)],
-        "next_step": _next(report, rel.as_posix(), glob, skipped, matches.ignore_parse_error, pattern),
+        "next_step": _next(report, rel.as_posix(), glob, skipped, matches, pattern),
     }
     if summary := _summary(report, matches):
         result["summary"] = summary

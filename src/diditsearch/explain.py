@@ -30,6 +30,7 @@ _EXAMPLE_LIMIT = 3
 _NESTED_LIMIT = 256
 # Amortize temporary config files and a local inventory over many paths.
 _LARGE_TREE = 512
+_INVALID_UTF8 = "Some searched text is invalid UTF-8. Check the encoding and retry with a UTF-8 copy."
 
 SkipKind = Literal["ignored", "hidden", "binary", "excluded"]
 
@@ -58,6 +59,7 @@ class ExplainReport(TypedDict):
 class _Matches:
     def __init__(self):
         self.ignore_parse_error = False
+        self.encoding_note = None
         self.limit = None
         self.skipped_counts = {}
         self.count = 0
@@ -539,16 +541,18 @@ def _outer_group(rg, outer, parent, candidates, flags):
 
 
 def _batches(files, base, limit, *, config=False):
+    # Prefix even a path named '-' so ripgrep always opens a file instead of stdin.
+    if config:
+        names = (os.sep.join((".", *p.parts[len(base.parts):])) for p in sorted(files, key=str))
+    else:
+        names = ("." + os.sep + os.fspath(p.relative_to(base)) for p in sorted(files))
+    yield from _name_batches(names, limit, config)
+
+
+def _name_batches(names, limit, config):
     batch, used = [], 0
-    ordered = sorted(files, key=str) if config else sorted(files)
-    for path in ordered:
-        # Prefix even a path named '-' so ripgrep always opens a file instead of stdin.
-        if config:
-            name = os.sep.join((".", *path.parts[len(base.parts):]))
-            size = len(name.encode("utf-8")) + 1
-        else:
-            name = "." + os.sep + os.fspath(path.relative_to(base))
-            size = _arg_size((name,)) + 1
+    for name in names:
+        size = len(name.encode("utf-8")) + 1 if config else _arg_size((name,)) + 1
         if size > limit:
             raise _Limit("A search path exceeded the command-line size limit.")
         if used + size > limit:
@@ -589,6 +593,28 @@ def _scan_files(rg, base, flags, paths, use_config):
     if use_config and not count:
         raise _ConfigUnavailable
     return names, clean, full
+
+
+def _check_encoding(rg, base, names, use_config, config_failed):
+    # A Unicode regex spans a whole line only if every byte decodes.
+    flags = ("--text", "--invert-match", "--line-regexp", "--files-with-matches", "-e", ".*")
+    limit = _ARG_LIMIT - _arg_size((*rg.command, *_SCAN, *flags, "--")) - 128
+    use_config = use_config and not config_failed
+    if not use_config:
+        batches = list(_name_batches(names, limit, False))
+        # Even small grouped scans can leave too few launches for argv.
+        if len(batches) > rg.runs and not config_failed and sys.getfilesystemencoding() == "utf-8":
+            use_config = all(name.isprintable() and not name[-1].isspace() for name in names)
+    if use_config:
+        batches = _name_batches(names, _GLOB_LIMIT, True)
+    for batch in batches:
+        out, clean, full = _scan_files(rg, base, flags, batch, use_config)
+        rg.remaining()
+        if not clean or not full:
+            raise _Incomplete("Incomplete UTF-8 scan.")
+        if out:
+            return _INVALID_UTF8
+    return None
 
 
 def _classify(rg, base, batch, use_config):
@@ -747,7 +773,8 @@ def explain(pattern, path=".", glob=None, *, timeout=5.0) -> ExplainReport:
 
     files_searched counts eligible text files searched, including empty files. NUL
     bytes after ripgrep's default decoding indicate binary data. Ignored or binary
-    inputs in the selected scope make a miss partial. Default hidden filtering
+    inputs in the selected scope make a miss partial. A miss that could match
+    non-ASCII text also requires UTF-8 validation. Default hidden filtering
     retains its original search status. A confirmed text match takes precedence
     over exclusions and interruptions. The count is unknown if the eligible search
     is interrupted.
@@ -848,6 +875,9 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         literal = ("--fixed-strings", case_flag, *multiline, "-e", pattern)
         limit = _ARG_LIMIT - _arg_size((*rg.command, *_SCAN, "--files-with-matches", *literal, "--")) - 128
 
+        # Unicode simple case folding includes long s and the Kelvin sign.
+        check_utf8 = not pattern.isascii() or (ignore_case and any(c in "sSkK" for c in pattern))
+        text_names = []
         filter_reason = None
         used_fallback = False
 
@@ -904,6 +934,8 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                 if grouped and not clean:
                     raise _Incomplete("Incomplete literal search.")
                 searched += len(paths)
+                if check_utf8 and not matched:
+                    text_names.extend(paths)
                 incomplete |= not clean
             if grouped or (config and classified):
                 record_binary(excluded)
@@ -1065,9 +1097,21 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         detail = "No files were selected by the requested scope." + _skip_note(ignored, hidden, binary)
         return _result("no_files", detail + extra_detail, 0, skipped_paths=examples, coverage_complete=not extra_detail)
 
+    encoding_note = None
     detail = "Found no literal match in the searched text files." if searched else "No eligible text files were searched."
     if matched:
         detail = "Found a literal match."
-    status = "matched" if matched else "partial" if ignored or binary else "no_match"
+    elif text_names and not extra_detail:
+        try:
+            encoding_note = _check_encoding(rg, base, text_names, use_config, config_failed)
+        except (_Incomplete, _ConfigUnavailable, OSError) as exc:
+            encoding_note = "Text encoding could not be checked."
+            if isinstance(exc, _Limit):
+                encoding_note += f" {exc}"
+        if encoding_note:
+            extra_detail = " " + encoding_note
+            if matches is not None:
+                matches.encoding_note = encoding_note
+    status = "matched" if matched else "partial" if ignored or binary or encoding_note else "no_match"
     return _result(status, detail + _skip_note(ignored, hidden, binary) + extra_detail, searched,
                    skipped_paths=examples, coverage_complete=not extra_detail)

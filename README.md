@@ -81,6 +81,10 @@ For a local [MCP](https://modelcontextprotocol.io/specification/2025-11-25/serve
 
 In this checkout (unreleased), agent calls also accept `ignore_case` (boolean, default `false`). For example, `{"pattern":"cache_ttl","ignore_case":true}` also matches `Cache_Ttl` and `CACHE_TTL`. This applies only to literal text. The pinned PyPI version above requires case-sensitive searches.
 
+Also unreleased, a miss is `partial` with incomplete coverage when searched text contains invalid UTF-8 and the literal could match non-ASCII text. This applies to non-ASCII literals and, with `ignore_case`, literals containing `s` or `k` in either case (long s and Kelvin sign). This catches many Latin-1, Shift_JIS and GBK files. For `review_encoding`, ask before retrying on a UTF-8 copy. If the check cannot finish, the summary says so and the next step is `narrow_scope`.
+
+Ripgrep decodes UTF-16 with a BOM. Legacy files starting with those same bytes can fool it. Encodings whose bytes are valid UTF-8, including UTF-7 and ISO-2022, can also escape detection. The search ignores encoding rules in `.gitattributes`.
+
 The unreleased checkout adds an optional `summary` to agent replies. A finished `partial` search can say “No match in the 5689 text files searched. Skipped 55 hidden or ignored files, 1392 binary files.” Report a miss only for searched text when `coverage_complete` is true and `files_searched` is positive. An incomplete search names the limit when known. Only an incomplete search that found a match warns of possible additional matches. An incomplete search without a match may omit the summary.
 
 Suggestions can use the requested path or filtered examples. Even a finished miss can recommend `review_file` for an explicitly requested file or a likely text file whose name fits the pattern or a positive glob. If only hidden folders fit the glob, `review_exclusions` can name a folder to inspect with approval.
