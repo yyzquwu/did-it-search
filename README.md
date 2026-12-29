@@ -2,7 +2,7 @@
 
 A search came back empty. Did it check the right files? Did It Search? shows skipped paths and verified Git ignore rules. It helps an agent choose the next search by pointing to clues like `loadSettings` instead of `load_settings`, or a caller outside the folder it searched.
 
-Keep plain ripgrep as your default. With broad retries it finds as much and runs faster.
+Keep plain ripgrep as your default.
 
 ## Install and try it
 
@@ -28,7 +28,7 @@ Search for a case-sensitive literal. Globs start at the searched directory or, f
 
 Use `--json` for scripts. Unknown `files_searched` and absent `follow_up_argv` are `null`. Inspect up to three `skipped_paths` before running suggestions. One folder can represent many files. Plain ripgrep suggestions can include Git data excluded by `explain`.
 
-Directory retries list filenames (`rg -l`). Named files can print matching lines. With complete coverage, a name or skip count can suggest one hidden or ignored file. If a glob selects nothing, check hidden or ignored examples first. Otherwise try dropping the glob.
+Directory retries list filenames (`rg -l`). Named files can print matching lines. With complete coverage, a name or skip count can suggest one hidden or ignored file. If a glob selects nothing, `explain` points to hidden or ignored examples when available. Otherwise it can suggest retrying without the glob.
 
 | `explain` result | Exit | How I read it |
 | --- | ---: | --- |
@@ -73,7 +73,7 @@ Ask before actions marked `requires_approval`.
 | --- | --- |
 | `report_match` | Report verified hits. |
 | `report_scoped_miss` | Limit the miss to searched text, even for `partial`. Require complete coverage and a positive search count. |
-| `retry_ignore_case` | Repeat with `ignore_case: true`. Narrow large searches that remain `partial`. |
+| `retry_ignore_case` | Repeat the same pattern, path and glob with `ignore_case: true`. Narrow large searches that remain `partial`. |
 | `review_glob` | Ask before dropping the glob. |
 | `review_variant` | Inspect `path` at one-based `line` for different spacing, quotes, line breaks or name style. |
 | `review_path` | Ask before retrying the same literal and glob in the suggested file. |
@@ -88,7 +88,7 @@ Ask before actions marked `requires_approval`.
 | `check_ripgrep` | Check PATH and ripgrep version. |
 | `check_search` | Check inputs and permissions. |
 
-After a miss, optional checks share 250 ms (500 ms on Windows). Agents can reread searched files for capitalization, check other visible text under the same directory without a filename glob, then recheck the original files for variants. Finally they can search elsewhere in the workspace unless the glob contains a path separator. The CLI can describe a variant in words. Literal counts stay intact. Patterns like `begin.*end` are literal.
+After a miss, optional checks share 250 ms (500 ms on Windows). Agents can reread searched files for capitalization, check other visible text under the same directory without a filename glob, then recheck the original files for variants. Finally they can search elsewhere in the workspace unless the glob contains a path separator. The CLI can flag a possible variant. Literal counts stay intact. Patterns like `begin.*end` are literal.
 
 The optional `summary` can flag unfinished glob checks or timed-out path checks. A missing hint rules nothing out.
 
@@ -103,6 +103,8 @@ The optional `summary` can flag unfinished glob checks or timed-out path checks.
 
 ## Test a search tool
 
+Searching a broader directory can find a missing caller but can also return matches outside the requested scope.
+
 Run adapter examples from the Did It Search source tree.
 
 ```sh
@@ -111,7 +113,7 @@ did-it-search check --json --adapter examples/plain_rg.py
 did-it-search fixtures search-fixtures
 ```
 
-The reference passes eight cases. Plain ripgrep passes four (exit 1). Inspect the exported fixtures and `cases.json` or connect your own tool through the [adapter protocol](#adapter-protocol).
+The reference passes eight cases. Plain ripgrep passes four (exit 1). The last command writes the fixtures and `cases.json` to a new directory. See the [adapter protocol](#adapter-protocol) to connect your own tool.
 
 ### Adapter protocol
 
@@ -148,7 +150,7 @@ After a timeout on Windows, the runner allows up to three seconds for `taskkill`
 
 ## Replay the Pi glob fix
 
-Pi missed `migrations/main/a.js` under `repo`. The replay checks that fix and a deeper decoy.
+For `migrations/main/*.js` under `repo`, Pi must find `repo/migrations/main/a.js` and leave out the deeper decoy under `repo/nested/migrations/main/`.
 
 With Git, ripgrep, `uvx` and Node.js 22.19+ (tested with Node 24), run the pinned replay of [the merged fix](https://github.com/earendil-works/pi/pull/11895).
 
@@ -168,7 +170,7 @@ did-it-search check --tool pi --case glob-root-hit --case glob-root-decoy --json
 
 The [example PR](https://github.com/yyzquwu/did-it-search/pull/1) shows a regression after downgrading Pi.
 
-**First PR — review the baseline.** Use Python 3.11+, Git, ripgrep and Node.js 22.19+ in your Pi project.
+**First PR — review the baseline.** Use Python 3.11+, Git, ripgrep and Node.js 22.19+ in your Pi project. Check the installed version, fixture fingerprint and accepted results before merging the baseline.
 
 ```sh
 python -m pip install "git+https://github.com/yyzquwu/did-it-search.git@v0.10.0"
