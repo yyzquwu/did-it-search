@@ -90,7 +90,7 @@ Ask before actions marked `requires_approval`.
 
 After a miss, optional checks share 250 ms (500 ms on Windows). Agents can reread files for capitalization, check other visible text under the same directory without a filename glob, then recheck the original files for variants. The CLI can flag a possible variant. Literal counts stay intact. Patterns like `begin.*end` are literal.
 
-Unless the glob contains a path separator, agents can then search visible files elsewhere in the workspace for whole names (`db` skips `feedback`). This check skips dotfiles, dot folders and [Git data](#search-limits). Globs like `*` or `.env` can still select dotfiles in the requested folder. `review_path` preserves `ignore_case: true` when used.
+Unless the glob contains a path separator, agents can then search visible files elsewhere in the workspace for whole names (`db` skips `feedback`). This check skips dotfiles and dot folders. It never suggests [Git data](#search-limits), but can read some of it. Globs like `*` or `.env` can still select dotfiles in the requested folder. `review_path` preserves `ignore_case: true` when used.
 
 The optional `summary` can flag unfinished glob checks or timed-out path checks. A missing hint rules nothing out.
 
