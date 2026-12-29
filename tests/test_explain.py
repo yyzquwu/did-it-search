@@ -86,6 +86,13 @@ class ExplainTests(unittest.TestCase):
         self.assertEqual(report["status"], "partial")
         self.assertFalse(report["coverage_complete"])
 
+    @unittest.skipUnless(os.name == "posix", "POSIX command-line batches")
+    def test_long_paths_leave_room_for_validation_and_exclusion_counts(self):
+        for i in range(100):
+            self.put(f"{i:03}" + "x" * 165, b"ok")
+        with patch("diditsearch.explain._ARG_LIMIT", 1200), patch("diditsearch.explain._PROCESS_LIMIT", 45):
+            self.assertTrue(self.report("no_match", 100, "é")["coverage_complete"])
+
     def test_validation_never_spends_the_literal_search_budget(self):
         path = self.put("a.txt", b"\xff" + "café".encode())
         with patch("diditsearch.explain._PROCESS_LIMIT", 3):

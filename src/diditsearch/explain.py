@@ -662,12 +662,15 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         multiline = ("--multiline",) if "\n" in pattern else ()
         case_flag = "--ignore-case" if ignore_case else "--case-sensitive"
         literal = ("--fixed-strings", case_flag, *multiline, "-e", pattern)
-        limit = _ARG_LIMIT - _arg_size((*rg.command, *_SCAN, "--files-with-matches", *literal, "--")) - 128
+        # Unicode simple case folding includes long s and the Kelvin sign.
+        check_utf8 = not pattern.isascii() or (ignore_case and any(c in "sSkK" for c in pattern))
+        # Leave room for the third pass within the same process budget.
+        # Windows command lines still need the smaller bound.
+        scan_limit = 2 * _ARG_LIMIT if check_utf8 and os.name == "posix" else _ARG_LIMIT
+        limit = scan_limit - _arg_size((*rg.command, *_SCAN, "--files-with-matches", *literal, "--")) - 128
 
         filter_reason = None
         used_fallback = False
-        # Unicode simple case folding includes long s and the Kelvin sign.
-        check_utf8 = not pattern.isascii() or (ignore_case and any(c in "sSkK" for c in pattern))
         text_batches = []
 
         def record_binary(batch, text):
@@ -680,7 +683,9 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
 
         def scan(batch, *, grouped=False):
             nonlocal incomplete, matched, searched
-            code, out, err = rg.run(base, *_SCAN, "--text", "--files-without-match", "-e", r"\x00", "--", *batch)
+            code, out, err = rg.run(
+                base, *_SCAN, "--text", "--files-without-match", "-e", r"\x00", "--", *batch, arg_limit=scan_limit,
+            )
             text = _names(out)
             clean = code in (0, 1) and not err
             if not clean:
@@ -691,7 +696,9 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                 record_binary(batch, text)
             paths = [name for name in batch if Path(name) in text]
             if paths:
-                code, out, err = rg.run(base, *_SCAN, "--files-with-matches", *literal, "--", *paths)
+                code, out, err = rg.run(
+                    base, *_SCAN, "--files-with-matches", *literal, "--", *paths, arg_limit=scan_limit,
+                )
                 hits = _names(out)
                 clean &= code in (0, 1) and not err
                 if grouped and not clean:
@@ -788,14 +795,10 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         if not matched and text_batches:
             # Validate only after all hits have had the full search budget.
             # A Unicode dot can span a whole line only if every byte decodes.
-            # Combine up to four batches on POSIX (96 KB). Windows needs the
-            # original command-line bound.
-            group_size = 1 if os.name == "nt" else 4
-            groups = iter(text_batches)
-            while group := list(islice(groups, group_size)):
+            for paths in text_batches:
                 code, out, err = rg.run(
                     base, *_SCAN, "--text", "--invert-match", "--line-regexp", "--files-with-matches",
-                    "-e", ".*", "--", *chain.from_iterable(group), arg_limit=group_size * _ARG_LIMIT,
+                    "-e", ".*", "--", *paths, arg_limit=scan_limit,
                 )
                 if code not in (0, 1) or err:
                     raise _Incomplete("Incomplete UTF-8 check.")
