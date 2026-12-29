@@ -80,6 +80,15 @@ def _fields(result, error):
     return status, detail, sorted(set(skipped)), evidence
 
 
+def _kill_windows_tree(process):
+    # Discover descendants before killing a venv launcher or Chocolatey shim.
+    with suppress(KeyError, OSError, subprocess.TimeoutExpired):
+        kill = Path(os.environ["SystemRoot"], "System32", "taskkill.exe")
+        subprocess.run([str(kill), "/PID", str(process.pid), "/T", "/F"],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=3)
+
+
 def _wait_for_cwd_release(root):
     # Windows can retain a child's CWD lock briefly after the launcher exits.
     deadline = time.monotonic() + 1
@@ -114,14 +123,8 @@ def _adapter_result(case, argv, timeout, env):
                 try:
                     process.wait(timeout=timeout)
                 except subprocess.TimeoutExpired as exc:
-                    # A Windows venv launcher starts a second Python process. Terminate
-                    # its tree before removing the per-case working directory.
                     if os.name == "nt":
-                        with suppress(KeyError, OSError, subprocess.TimeoutExpired):
-                            kill = Path(os.environ["SystemRoot"], "System32", "taskkill.exe")
-                            subprocess.run([str(kill), "/PID", str(process.pid), "/T", "/F"],
-                                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                           stderr=subprocess.DEVNULL, timeout=3)
+                        _kill_windows_tree(process)
                     else:
                         try:
                             os.killpg(process.pid, signal.SIGKILL)
