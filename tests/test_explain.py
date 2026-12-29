@@ -321,6 +321,14 @@ class ExplainTests(unittest.TestCase):
         self.assertFalse(report["coverage_complete"])
         self.assertIn("output limit", report["detail"])
 
+    def test_hidden_inventory_limit_prevents_encoding_check(self):
+        self.put("visible.txt", b"caf\xe9")
+        with patch("diditsearch.explain._PROCESS_LIMIT", 4):
+            report = self.report("partial", 1, "café")
+        self.assertFalse(report["coverage_complete"])
+        self.assertIn("Exclusion examples incomplete", report["detail"])
+        self.assertIn("encoding could not be checked", report["detail"])
+
     def test_hidden_directory_and_binary_are_reported_separately(self):
         self.put(".gitignore", b"other/\n")
         self.put(".git/metadata.txt", b"needle")
