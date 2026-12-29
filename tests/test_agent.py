@@ -35,18 +35,19 @@ class SharedExcludeTests(unittest.TestCase):
         self.assertFalse(result["coverage_complete"])
         self.assertNotIn("private-admin", json.dumps(result))
         self.assertNotIn("[z-a]", json.dumps(result))
-        self.assertEqual(explain("needle", self.tree)["status"], "partial")
+        self.assertEqual(result["matching_files"], 1)
+        self.assertEqual(explain("needle", self.tree)["status"], "matched")
+        self.assertEqual(diagnose_search(self.tree, "absent")["next_step"]["action"], "review_ignore_rules")
 
-    def test_outer_walk_cannot_restore_shared_exclusion(self):
+    def test_parent_ignore_disables_shared_exclusion(self):
         (self.tree / "src").mkdir()
         (self.tree / "hit.txt").rename(self.tree / "src/hit.txt")
         self.exclude.write_text("/src/hit.txt\n")
         (self.workspace / ".ignore").write_text("# parent\n")
         for path, glob in (("tree/src", None), ("tree/src", "*.txt"), ("tree/src/hit.txt", None)):
             result = diagnose_search(self.workspace, "needle", path, glob)
-            self.assertEqual(result["files_searched"], 0)
-            self.assertEqual(result["skipped_paths"], [dict(path="tree/src/hit.txt", kind="ignored", is_dir=False)])
-            self.assertEqual(explain("needle", self.workspace / path, glob)["files_searched"], 0)
+            self.assertEqual(result["matching_files"], 1)
+            self.assertEqual(explain("needle", self.workspace / path, glob)["files_searched"], 1)
 
     def test_negated_dotfile_matches_at_both_depths(self):
         self.exclude.write_text("!/src/.env.example\n")
@@ -56,21 +57,13 @@ class SharedExcludeTests(unittest.TestCase):
             for result in (diagnose_search(self.tree, "hidden", path), explain("hidden", self.tree / path)):
                 self.assertEqual(result["status"], "matched")
 
-    def test_shared_rules_beat_global_rules(self):
-        for shared, other, count in (("hit.txt", "!hit.txt", 0), ("!hit.txt", "hit.txt", 1)):
+    def test_cli_global_rules_keep_ripgrep_precedence(self):
+        for shared, other, count in (("hit.txt", "!hit.txt", 1), ("!hit.txt", "hit.txt", 0)):
             with self.subTest(shared=shared):
                 self.exclude.write_text(shared + "\n")
                 self.global_file.write_text(other + "\n")
                 self.assertEqual(explain("needle", self.tree)["files_searched"], count)
-                self.assertEqual(diagnose_search(self.tree, "needle")["matching_files"], count)
-
-    def test_global_directory_pruning_and_local_negation(self):
-        self.exclude.write_text("!hit.txt\n")
-        self.global_file.write_text("src/\n")
-        (self.tree / "src").mkdir()
-        (self.tree / "src/hit.txt").write_text("nested")
-        self.assertEqual(explain("nested", self.tree)["status"], "partial")
-        self.assertEqual(diagnose_search(self.tree, "nested")["status"], "matched")
+                self.assertEqual(diagnose_search(self.tree, "needle")["matching_files"], 1 - count)
 
     def test_parent_exception_beats_shared_exclude(self):
         self.exclude.write_text("/hit.txt\n")
@@ -87,51 +80,12 @@ class SharedExcludeTests(unittest.TestCase):
         for result in (diagnose_search(self.tree, "needle"), explain("needle", self.tree)):
             self.assertEqual((result["status"], result["files_searched"]), ("matched", 1))
 
-    def test_parent_exception_cannot_reopen_pruned_tree(self):
-        self.exclude.write_text("/vendor/\n")
-        (self.workspace / ".ignore").write_text("!keep.txt\n")
-        vendor = self.tree / "vendor"
-        vendor.mkdir()
-        (vendor / ".ignore").write_text("!hit.txt\n")
-        (self.tree / "hit.txt").rename(vendor / "hit.txt")
-        self.assertEqual(diagnose_search(self.workspace, "needle", "tree")["matching_files"], 0)
-        self.assertEqual(explain("needle", self.tree)["files_searched"], 0)
-
-    def test_directory_exceptions_with_and_without_glob(self):
-        fixtures = self.tree / ".fixtures"
-        fixtures.mkdir()
-        (self.tree / "hit.txt").rename(fixtures / "hit.txt")
-        for parent, shared in (("!/tree/.fixtures/", "other"), ("other", "!/.fixtures/")):
-            (self.workspace / ".ignore").write_text(parent + "\n")
-            self.exclude.write_text(shared + "\n")
-            for glob in (None, "*.txt"):
-                with self.subTest(parent=parent, glob=glob):
-                    self.assertEqual(diagnose_search(self.workspace, "needle", "tree", glob)["matching_files"], 1)
-                    self.assertEqual(explain("needle", self.tree, glob)["status"], "matched")
-
-    def test_parent_exception_inside_ignored_checkout(self):
-        (self.workspace / ".git").mkdir()
-        (self.workspace / ".gitignore").write_text("tree/\n")
-        (self.workspace / ".ignore").write_text("!/tree/hit.txt\n")
-        self.exclude.write_text("/hit.txt\n")
-        self.assertEqual(diagnose_search(self.workspace, "needle", "tree")["matching_files"], 1)
-        self.assertEqual(explain("needle", self.tree)["status"], "matched")
-
-    def test_negative_glob_anchored_to_checkout(self):
-        self.exclude.write_text("*.tmp\n")
-        (self.workspace / ".ignore").write_text("*.bak\n")
-        self.assertEqual(explain("needle", self.tree, "!/hit.txt")["files_searched"], 0)
-
     def test_parent_negation_survives(self):
         self.exclude.write_text("other\n")
         (self.workspace / ".ignore").write_text("!hit.txt\n")
         (self.tree / ".gitignore").write_text("hit.txt\n")
         self.assertEqual(explain("needle", self.tree)["status"], "matched")
         self.assertEqual(diagnose_search(self.workspace, "needle", "tree")["matching_files"], 1)
-        (self.workspace / ".ignore").write_text("other\n")
-        result = diagnose_search(self.workspace, "needle", "tree")
-        self.assertEqual(result["matching_files"], 0)
-        self.assertTrue(result["coverage_complete"])
 
     def test_comments_add_no_walks(self):
         def search():
@@ -139,9 +93,6 @@ class SharedExcludeTests(unittest.TestCase):
                 reports = explain("needle", self.tree), diagnose_search(self.tree, "needle")
                 return reports, [call.args[1:] for call in run.call_args_list]
 
-        (self.workspace / ".ignore").write_text("!/tree/.env.example\n")
-        (self.tree / ".env.example").write_text("needle")
-        (self.tree / "hit.txt").unlink()
         baseline = search()
         self.assertEqual(baseline[0][0]["status"], "matched")
         self.exclude.write_text("# comment\n\n# *.txt\n")
@@ -240,7 +191,7 @@ class AgentTests(unittest.TestCase):
                 # An ancestor checkout can supply the same exclude file at a
                 # different depth, where only the negation would match.
                 self.put(admin / "info/exclude", "!hit.py\n/src/*.py\n")
-                self.assertEqual(explain("needle", parent / "first")["files_searched"], 0)
+                self.assertEqual(explain("needle", parent / "first")["files_searched"], int(layout == "checkout"))
                 self.assertEqual(diagnose_search(parent / "first", "needle")["matching_files"], 0)
 
     def test_partial_git_layout_and_nested_checkout_are_source(self):

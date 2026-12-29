@@ -53,6 +53,7 @@ class ExplainReport(TypedDict):
 class _Matches:
     def __init__(self):
         self.ignore_parse_error = False
+        self.bad_shared = False
         self.count = 0
         self.paths = []
 
@@ -101,6 +102,8 @@ def _rg_path():
 class _Ripgrep:
     def __init__(self, deadline, executable):
         self.metadata = {}
+        self.shared = {}
+        self.bad_shared = False
         self.deadline = deadline
         self.left = _OUTPUT_LIMIT
         self.runs = _PROCESS_LIMIT
@@ -109,31 +112,21 @@ class _Ripgrep:
         self.command = (os.path.abspath(executable), "--no-config", "--no-follow", "--threads=1")
 
     def in_metadata(self, directory):
-        # Bare repositories and separate Git directories can have arbitrary
-        # names. Check each ancestor once, including for explicitly named files.
+        # A checkout inside a bare repository starts a new source tree.
         if directory in self.metadata:
             return self.metadata[directory]
-        pending = []
-        while directory not in self.metadata:
+        for path in reversed((directory, *directory.parents)):
+            if path in self.metadata:
+                continue
             self.remaining()
-            pending.append(directory)
-            if directory == directory.parent:
-                break
-            directory = directory.parent
-
-        # A checkout inside a bare repo starts a new source tree. Only probe
-        # for .git where it could change the answer, once per directory.
-        metadata = self.metadata.get(directory, False)
-        for path in reversed(pending):
-            if not metadata and (path / "HEAD").is_file():
-                metadata = (
-                    (path / "commondir").is_file() and (path / "gitdir").is_file()
-                    or (path / "objects").is_dir() and (path / "refs").is_dir() and (path / "config").is_file()
-                )
-            if metadata and (path / ".git").exists():
-                metadata = False
-            self.metadata[path] = metadata
-        return metadata
+            inside = self.metadata.get(path.parent, False)
+            if inside:
+                inside = not (path / ".git").exists()
+            elif (path / "HEAD").is_file():
+                inside = ((path / "commondir").is_file() and (path / "gitdir").is_file()
+                          or (path / "objects").is_dir() and (path / "refs").is_dir() and (path / "config").is_file())
+            self.metadata[path] = inside
+        return self.metadata[directory]
 
     def remaining(self):
         remaining = self.deadline - time.monotonic()
@@ -221,33 +214,6 @@ def _path(path):
     return path.resolve(strict=True)
 
 
-def _gitfile_exclude(root):
-    """Resolve Git's gitfile and optional commondir relative to their owners."""
-    from .evidence_rules import _read_small, _stat
-
-    marker = root / ".git"
-    if not marker.is_file():
-        return None
-    data = _read_small(marker, _stat(marker))
-    if not data or not data.startswith(b"gitdir: "):
-        return None
-    try:
-        admin = _path(root / os.fsdecode(data[8:].rstrip(b"\r\n")))
-        pointer = admin / "commondir"
-        if info := _stat(pointer):
-            common = _read_small(pointer, info)
-            if not common:
-                return None
-            admin = _path(admin / os.fsdecode(common.rstrip(b"\r\n")))
-        if (admin / "HEAD").is_file():
-            exclude = _path(admin / "info/exclude")
-            if exclude.is_file():
-                return exclude
-    except (FileNotFoundError, NotADirectoryError, ValueError):
-        pass
-    return None
-
-
 def _walk_root(directory, workspace=None):
     # Start above applicable ignore rules so an explicit path cannot bypass an ignored parent.
     root = directory
@@ -286,106 +252,50 @@ def _names(output):
     return {Path(name) for name in os.fsdecode(bytes(output)).split("\0") if name}
 
 
-def _shared_rules(root):
+def _shared_exclude(root):
     from .evidence_rules import _read_small, _stat
 
-    exclude = _gitfile_exclude(root)
-    if not exclude:
+    admin = root
+    try:
+        for name, prefix in ((".git", b"gitdir: "), ("commondir", b"")):
+            pointer = admin / name
+            info = _stat(pointer)
+            if name == "commondir" and info is None:
+                break
+            data = _read_small(pointer, info)
+            if not data or not data.startswith(prefix):
+                return
+            admin = _path(admin / os.fsdecode(data.removeprefix(prefix).rstrip(b"\r\n")))
+        exclude = _path(admin / "info/exclude")
+        data = _read_small(exclude, _stat(exclude))
+        if data and (admin / "HEAD").is_file() and any(
+            line.strip() and not line.startswith(b"#") for line in data.removeprefix(b"\xef\xbb\xbf").splitlines()
+        ):
+            return exclude
+    except (OSError, ValueError):
         return None
-    data = _read_small(exclude, _stat(exclude))
-    if data is not None and not any(
-        line.rstrip(b" \r") and not line.startswith(b"#")
-        for line in data.removeprefix(b"\xef\xbb\xbf").split(b"\n")
-    ):
-        return None
-
-    return exclude
 
 
-def _rebased_rules(rg, path, prefix, dest):
-    """Anchor checkout patterns when walking from a parent .ignore."""
-    from .evidence_rules import _read_small, _stat
-
-    data = _read_small(path, _stat(path))
-    if data is None or b"\n" in prefix or b"\r" in prefix:
-        raise _Incomplete("Cannot verify parent ignore exceptions.")
-    with dest.open("wb") as out:
-        for pattern in data.removeprefix(b"\xef\xbb\xbf").split(b"\n"):
-            rg.remaining()
-            pattern = pattern.rstrip(b"\r")
-            if not pattern.strip() or pattern.startswith(b"#"):
-                continue
-            negative = pattern.startswith(b"!")
-            pattern = pattern.removeprefix(b"!")
-            # Basenames match at every depth. A trailing slash only marks a directory.
-            recursive = b"/" not in pattern.removesuffix(b"/")
-            line = (b"!" if negative else b"") + prefix + (b"**/" if recursive else b"")
-            line += pattern.removeprefix(b"/") + b"\n"
-            if len(line) > rg.left:
-                raise _Incomplete("Parent ignore exceptions exceeded the search budget.")
-            rg.left -= len(line)
-            out.write(line)
-    return dest
-
-
-def _shared_paths(rg, root, outer, target, explicit, glob, shared, use_global, candidates=None):
-    # Keep Git's default global file below shared rules in both walks.
-    global_file = None
-    if use_global:
-        config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-        path = config / "git/ignore"
-        if path.is_absolute() and path.is_file():
-            global_file = path.resolve(strict=True)
-
-    def options(default):
-        flags = ("--no-ignore-parent", "--no-ignore-global")
-        if default:
-            flags += ("--ignore-file", str(default))
-        return flags
-
-    def walk(base, exclude, default, *extra):
-        flags = options(default) + extra
-        return _workspace_walk(rg, base, target, explicit, glob, candidates, flags=flags, shared=exclude)
-
-    eligible = walk(root, shared, global_file)
-    if outer is not None:
-        # Parent exceptions must act during traversal, before a pruned
-        # directory can contribute either filenames or nested ignore rules.
-        prefix = os.fsencode("/" + "/".join(map(_literal_glob, root.relative_to(outer).parts)) + "/")
-        with TemporaryDirectory() as tmp:
-            exclude = _rebased_rules(rg, shared, prefix, Path(tmp) / "exclude")
-            default = global_file and _rebased_rules(rg, global_file, prefix, Path(tmp) / "global")
-            inherited = walk(outer, exclude, default)
-            if not inherited:
-                # An enclosing Git rule can prune the checkout itself. Replay
-                # only names allowed by shared rules and parent ripgrep rules.
-                possible = walk(outer, exclude, default, "--no-ignore-vcs")
-                possible = {p for p in possible if p.is_relative_to(target)}
-                inherited = _nested_inclusions(
-                    rg, outer, root, target, explicit, eligible, None, possible, flags=options(default), shared=exclude
-                )
-            eligible |= inherited
-    return {p for p in eligible if p.is_relative_to(target)}
-
-
-def _files(rg, cwd, *args, paths=(".",), shared=None):
-    if shared is not None:
-        args = (*args, "--ignore-file", str(shared))
-    code, out, err = rg.run(cwd, *_LIST, *args, *_METADATA, "--", *paths)
+def _files(rg, cwd, *args, paths=(".",)):
+    # Anchor shared rules at the checkout and leave --no-ignore accounting alone.
+    shared = rg.shared.get(cwd) if "--no-require-git" in args else None
+    extra = ("--ignore-file", str(shared)) if shared else ()
+    code, out, err = rg.run(cwd, *_LIST, *args, *extra, *_METADATA, "--", *paths)
+    if shared and err and os.fsencode(shared) + b": line " in err:
+        rg.bad_shared = True
+        rg.shared.clear()
+        return _files(rg, cwd, *args, paths=paths)
     if err.startswith((b"error parsing glob", b"rg: error parsing glob")):
         raise ValueError("Invalid ripgrep glob.")
     if code not in (0, 1) or err:
         message = "Ripgrep could not enumerate the scope or read its ignore rules."
-        if shared is not None:
-            # Only normalize this exact external filename for warning classification.
-            err = err.replace(os.fsencode(shared) + b": line ", b"./.git/info/exclude: line ")
         if code in (0, 1) and "--no-ignore" not in args and all(
             _IGNORE_WARNING.fullmatch(line) for line in err.splitlines()
         ):
             raise _IgnoreParseError(message)
         raise _Incomplete(message)
     files = (cwd / name for name in _names(out))
-    return {path for path in files if not rg.in_metadata(path.parent)}
+    return {p for p in files if not rg.in_metadata(p.parent)}
 
 
 def _selected(rg, target, directory, glob, workspace=None):
@@ -404,27 +314,27 @@ def _hidden(path):
     return path.name.startswith(".") or (os.name == "nt" and path.stat().st_file_attributes & stat.FILE_ATTRIBUTE_HIDDEN)
 
 
-def _workspace_walk(rg, root, target, hidden, glob=None, candidates=None, *, flags=(), shared=None):
+def _workspace_walk(rg, root, target, hidden, glob=None, candidates=None):
     """Read parent rules within the workspace, including explicit re-inclusions."""
     parts = target.relative_to(root).parts
-    opts = ("--no-require-git", *flags)
+    opts = ("--no-require-git",)
     if hidden:
         # A positive glob overrides ignore rules. Keep this eligibility check independent.
-        return _files(rg, root, "--hidden", *opts, *_prune(parts), shared=shared)
+        return _files(rg, root, "--hidden", *opts, *_prune(parts))
     # Exclusions apply below the target, never to the target or its ancestors.
     if parts and glob and not glob.startswith("#"):
         prefix = "/" + "/".join(map(_literal_glob, parts)) + "/"
         if glob.startswith("!"):
-            glob = "!" + prefix + ("" if "/" in glob.removesuffix("/") else "**/") + glob[1:].removeprefix("/")
+            glob = "!" + prefix + ("" if "/" in glob.removesuffix("/") else "**/") + glob[1:]
         elif "/" in glob:
-            glob = prefix + glob.removeprefix("/")
+            glob = prefix + glob
     if glob:
         opts = ("--glob", glob, *opts)
 
     def walk(*extra):
         if candidates is not None:
-            return _restricted(rg, root, target, candidates, *opts, *extra, shared=shared)
-        return _files(rg, root, *opts, *extra, *_prune(parts), shared=shared)
+            return _restricted(rg, root, target, candidates, *opts, *extra)
+        return _files(rg, root, *opts, *extra, *_prune(parts))
 
     # Naming a hidden directory makes its ancestors visible, not its hidden children.
     # These low-priority rules contain only depths, never workspace names or contents.
@@ -437,7 +347,7 @@ def _workspace_walk(rg, root, target, hidden, glob=None, candidates=None, *, fla
         return walk("--ignore-file", str(rules))
 
 
-def _nested_inclusions(rg, outer, root, target, hidden, eligible, glob, possible, *, flags=(), shared=None):
+def _nested_inclusions(rg, outer, root, target, hidden, eligible, glob, possible):
     """Replay ambiguous names when the outer Git walk prunes the entire nested repo."""
     from .evidence_rules import _read_small, _regular, _stat
 
@@ -473,12 +383,10 @@ def _nested_inclusions(rg, outer, root, target, hidden, eligible, glob, possible
                     rules.append(".gitignore")
                     git = parent / ".git"
                     if meta := _stat(git):
-                        # Only replay files already eligible under any active shared rules.
-                        local = _regular(meta, stat.S_ISDIR)
-                        if not local and not (parent == root and _regular(meta, stat.S_ISREG)):
+                        if not _regular(meta, stat.S_ISDIR):
                             raise _Incomplete("Unsupported nested Git metadata.")
                         (dst / ".git").mkdir(exist_ok=True)
-                        if local and (info := _stat(git / "info")):
+                        if info := _stat(git / "info"):
                             if not _regular(info, stat.S_ISDIR):
                                 raise _Incomplete("Unsupported Git exclude directory.")
                             rules.append(".git/info/exclude")
@@ -493,7 +401,7 @@ def _nested_inclusions(rg, outer, root, target, hidden, eligible, glob, possible
                     rg.left -= len(data)
                     (dst / name).parent.mkdir(exist_ok=True)
                     (dst / name).write_bytes(data)
-        found = _workspace_walk(rg, tree, tree / target.relative_to(outer), hidden, glob, flags=flags, shared=shared)
+        found = _workspace_walk(rg, tree, tree / target.relative_to(outer), hidden, glob)
         return missing & {outer / p.relative_to(tree) for p in found}
 
 
@@ -539,7 +447,7 @@ def _positive_files(rg, target, eligible, glob):
     return eligible & named, pending
 
 
-def _restricted(rg, root, target, eligible, *flags, shared=None):
+def _restricted(rg, root, target, eligible, *flags):
     """Walk only directories leading to already eligible files."""
     if not eligible:
         return set()
@@ -562,7 +470,7 @@ def _restricted(rg, root, target, eligible, *flags, shared=None):
                     if size > _GLOB_LIMIT:
                         raise _FilterLimit("Too many directory filters.")
                     opts.extend(("--glob", rule))
-    return eligible & _files(rg, root, *flags, *opts, shared=shared)
+    return eligible & _files(rg, root, *flags, *opts)
 
 
 def _outer_group(rg, outer, parent, candidates, flags):
@@ -761,20 +669,12 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
             rg.command += ("--no-ignore-parent", "--no-ignore-global")
         base = target if directory else target.parent
         root = _walk_root(base, workspace)
-        if (root / ".git").exists():
-            rg.metadata[root] = False
-        # A directory may contain worktrees even when its own files are metadata.
-        if not directory and rg.in_metadata(base):
-            return _result("no_files", "Git metadata is outside the search scope.", 0, coverage_complete=True)
         glob_args = ("--glob", glob) if glob is not None else ()
         explicit = not directory or bool(glob and not glob.startswith(("!", "#") if workspace else "!"))
-        shared = _shared_rules(root)
         scope = set()
         if not directory:
             scope = _selected(rg, target, False, glob, workspace)
-        elif workspace is None and not shared:
-            scope = _files(rg, target, "--no-require-git", *glob_args)
-        elif explicit:
+        elif workspace is not None and explicit:
             # A quiet name-only probe can prove a glob empty without printing
             # every unrelated filename. Include hidden and ignored candidates.
             code, _, err = rg.run(target, *_LIST, "--quiet", "--no-ignore", "--hidden", *glob_args,
@@ -782,19 +682,23 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
             if code == 1 and not err:
                 return _result("no_files", "No files were selected by the requested scope.", 0, coverage_complete=True)
         outer = None
-        if (shared or scope or workspace is not None) and (root / ".git").exists():
+        if (root / ".git").exists():
+            rg.metadata[root] = False
             outer = next((p for p in reversed(root.parents)
                           if workspace is None or p.is_relative_to(workspace)
                           if (p / ".ignore").is_file() or (p / ".rgignore").is_file()), None)
+            if outer is None and (exclude := _shared_exclude(root)):
+                rg.shared[root] = exclude
+        if not directory and rg.in_metadata(base):
+            return _result("no_files", "Git metadata is outside the search scope.", 0, coverage_complete=True)
+        if directory and workspace is None and not rg.shared:
+            scope = _files(rg, target, "--no-require-git", *glob_args)
         incomplete = False
         pending = set()
-        if workspace is not None or shared:
-            if shared:
-                eligible = _shared_paths(rg, root, outer, target, explicit, glob, shared, workspace is None)
-            else:
-                eligible, incomplete = _workspace_paths(
-                    rg, root, outer, target, explicit, glob if directory else None, matches=matches
-                )
+        if workspace is not None or rg.shared:
+            eligible, incomplete = _workspace_paths(
+                rg, root, outer, target, explicit, glob if directory else None, matches=matches
+            )
             if not directory:
                 eligible &= scope
             else:
@@ -915,13 +819,10 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
             # A positive glob already selects matching dotfiles in visible folders.
             yield from verified_batches(eligible)
             if pending:
-                if shared:
-                    recovered = _shared_paths(rg, root, outer, target, False, glob, shared, workspace is None, pending)
-                else:
-                    recovered, partial = _workspace_paths(
-                        rg, root, outer, target, False, glob, pending, matches=matches
-                    )
-                    incomplete |= partial
+                recovered, partial = _workspace_paths(
+                    rg, root, outer, target, False, glob, pending, matches=matches
+                )
+                incomplete |= partial
                 recovered &= pending
                 yield from verified_batches(recovered)
                 scope.update(recovered)
@@ -929,6 +830,10 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
 
         for batch in batches():
             scan(batch)
+        if rg.bad_shared:
+            if matches is not None:
+                matches.bad_shared = True
+            raise _IgnoreParseError("Ripgrep could not parse shared ignore rules.")
         if incomplete:
             raise _Incomplete("Ripgrep could not read or search all eligible files.")
         if filter_reason:

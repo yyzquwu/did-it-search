@@ -101,6 +101,8 @@ def diagnose_search(root, pattern, path=".", glob=None, *, timeout=5.0, ignore_c
         "matching_files": matches.count, "matching_paths": [p for p in hits if len(p) <= 1024 and _relative(p)],
         "next_step": _next(report, rel.as_posix(), glob, skipped, matches.ignore_parse_error),
     }
+    if matches.bad_shared:
+        result["next_step"] = {"action": "review_ignore_rules", "requires_approval": True}
     if len(skipped) < len(report["skipped_paths"]):
         result["skipped_paths_withheld"] = True
     return result
