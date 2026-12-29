@@ -10,7 +10,9 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from diditsearch.agent import diagnose_search
-from diditsearch.explain import _explain, _git_head, _prune, _Ripgrep, explain
+from diditsearch.explain import (
+    _explain, _git_head, _prune, _REJECT_CONFIG, _REJECT_REQUIRE_GIT, _Ripgrep, explain,
+)
 
 
 class AgentTests(unittest.TestCase):
@@ -198,10 +200,11 @@ class AgentTests(unittest.TestCase):
 
     def test_unsupported_ripgrep_on_failed_listing(self):
         for failure, version in (
-            ((1, b"", b"error: Found argument '--no-config'"), "0.7.1"),
-            ((1, b"", b"error: Found argument '--no-require-git'"), "0.10.0"),
-            ((2, b"", b"error: Found argument '--no-require-git'"), "11.0.2"),
-            ((0, b"", b"private/commondir: No such file or directory"), "12.0.0"),
+            ((1, b"", _REJECT_CONFIG), "0.7.1"),
+            ((1, b"", _REJECT_REQUIRE_GIT), "0.10.0"),
+            ((2, b"", _REJECT_REQUIRE_GIT + b"\n"), "11.0.2"),
+            ((0, b"", b"private/commondir: No such file or directory (os error 2)\n"), "12.0.0"),
+            ((0, b"", b"repo\\commondir: The system cannot find the file specified. (os error 2)\r\n"), "12.0.0"),
         ):
             banner = f"ripgrep {version} (rev abc)\nprivate build details".encode()
             with self.subTest(version=version), patch.object(_Ripgrep, "run", side_effect=[
@@ -215,10 +218,22 @@ class AgentTests(unittest.TestCase):
                 self.assertEqual(result["summary"], message)
                 self.assertEqual(explain("needle", self.root)["detail"], message)
 
+    def test_mixed_ripgrep_diagnostics_do_not_probe_version(self):
+        for error in (
+            b"EACCES (os error 13)", b"permission denied", "Accès refusé".encode(),
+            b"Access is denied.", b"Operation not permitted", b"Permission denied",
+        ):
+            for diagnostic in (_REJECT_CONFIG, _REJECT_REQUIRE_GIT, _REJECT_REQUIRE_GIT + b"\n",
+                               b"repo/commondir: missing (os error 2)\n"):
+                err = diagnostic + b"denied: " + error + b"\n"
+                with self.subTest(err=err), patch.object(_Ripgrep, "run", return_value=(2, b"", err)) as run:
+                    self.check("partial", None, "narrow_scope", complete=False)
+                    run.assert_called_once()
+
     def test_listing_failure_requires_verified_old_version(self):
         for banner in (b"ripgrep 12.0.1", b"ripgrep 11.0.private", b"private"):
             with self.subTest(banner=banner), patch.object(_Ripgrep, "run", side_effect=[
-                (2, b"", b"error: Found argument '--no-require-git'"), (0, banner, b"")
+                (2, b"", _REJECT_REQUIRE_GIT), (0, banner, b"")
             ]):
                 result = self.check("partial", None, "narrow_scope", complete=False)
                 self.assertNotIn("private", json.dumps(result))

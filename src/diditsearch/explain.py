@@ -339,17 +339,42 @@ def _names(output):
     return {Path(name) for name in os.fsdecode(bytes(output)).split("\0") if name}
 
 
+# Exact stderr from rg 0.7.1 and 0.10.0. Versions 11.0.1 and 11.0.2
+# append one more newline. Extra diagnostics must keep the original failure.
+_REJECT_CONFIG = (
+    b"error: Found argument '--no-config' which wasn't expected, or isn't valid in this context\n"
+    b"\n"
+    b"USAGE:\n"
+    b"    \n"
+    b"    rg [options] PATTERN [path ...]\n"
+    b"    rg [options] [-e PATTERN ...] [-f FILE ...] [path ...]\n"
+    b"    rg [options] --files [path ...]\n"
+    b"    rg [options] --type-list\n"
+    b"\n"
+    b"For more information try --help\n"
+)
+_REJECT_REQUIRE_GIT = (
+    b"error: Found argument '--no-require-git' which wasn't expected, or isn't valid in this context\n"
+    b"\tDid you mean --no-ignore-parent?\n"
+    b"\n"
+    b"USAGE:\n"
+    b"    \n"
+    b"    rg [OPTIONS] PATTERN [PATH ...]\n"
+    b"    rg [OPTIONS] [-e PATTERN ...] [-f PATTERNFILE ...] [PATH ...]\n"
+    b"    rg [OPTIONS] --files [PATH ...]\n"
+    b"    rg [OPTIONS] --type-list\n"
+    b"    command | rg [OPTIONS] PATTERN\n"
+    b"\n"
+    b"For more information try --help\n"
+)
+_REJECTIONS = (_REJECT_CONFIG, _REJECT_REQUIRE_GIT, _REJECT_REQUIRE_GIT + b"\n")
+_MISSING_COMMONDIR = re.compile(rb"(?:.*[\\/])?commondir: .* \(os error 2\)")
+
+
 def _check_ripgrep_version(rg, cwd, err):
-    # Older releases reject these options. 12.0.0 warns on separate Git
-    # directories without commondir. Preserve unrelated and mixed I/O errors.
-    rejected = err.startswith((b"error: Found argument '--no-require-git'",
-                               b"error: Found argument '--no-config'"))
-    missing = rb".*[\\/]commondir: No such file or directory(?: \(os error 2\))?"
-    if not err or b"Permission denied" in err:
+    lines = err.splitlines()
+    if err not in _REJECTIONS and not (lines and all(map(_MISSING_COMMONDIR.fullmatch, lines))):
         return
-    if not rejected and not all(re.fullmatch(missing, line) for line in err.splitlines()):
-        return
-    # Use the same executable and remaining budgets.
     try:
         code, out, _ = rg.run(cwd, "--version")
     except (OSError, _Incomplete):

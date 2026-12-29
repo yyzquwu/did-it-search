@@ -51,14 +51,16 @@ class CliTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "POSIX rg shim")
     def test_old_ripgrep_demo_and_empty_glob(self):
         from diditsearch.agent import diagnose_search
+        from diditsearch.explain import _REJECT_REQUIRE_GIT
 
         with TemporaryDirectory() as tmp:
             rg = Path(tmp, "rg")
+            Path(tmp, "rejection").write_bytes(_REJECT_REQUIRE_GIT + b"\n")
             rg.write_text(
                 '#!/bin/sh\n'
                 'case "$*" in\n'
                 '  --version) echo "ripgrep 11.0.2" ;;\n'
-                '  *--no-require-git*) echo "error: Found argument \'--no-require-git\'" >&2; exit 2 ;;\n'
+                '  *--no-require-git*) cat "${0%/*}/rejection" >&2; exit 2 ;;\n'
                 '  *) exit 1 ;;\n'
                 'esac\n'
             )
