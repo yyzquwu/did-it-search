@@ -737,8 +737,30 @@ class AgentTests(unittest.TestCase):
         rules.chmod(0)
         if os.access(rules, os.R_OK):
             self.skipTest("User can still read mode 000 files")
-        self.check("partial", None, "review_ignore_rules", pattern="absent", complete=False)
-        self.check("partial", None, "review_ignore_rules", "src/main.py", complete=False)
+        self.check("partial", 1, "review_ignore_rules", pattern="absent", complete=False)
+        hit = self.check("matched", 1, "report_match", "src/main.py", complete=False)
+        self.assertEqual(hit["matching_paths"], ["src/main.py"])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX file permissions")
+    def test_unreadable_rules_preserve_hits_and_counts(self):
+        self.put("bad/deep/main.py")
+        self.put("good.py")
+        for name in (".gitignore", ".ignore", ".rgignore"):
+            for folder, start, count in (("", ".", 2), ("bad/deep/", ".", 2), ("bad/", "bad/deep", 1)):
+                with self.subTest(rule=folder + name, start=start):
+                    rules = self.put(folder + name, "*.py\n")
+                    rules.chmod(0)
+                    if os.access(rules, os.R_OK):
+                        self.skipTest("User can still read mode 000 files")
+                    with patch("diditsearch.explain._LARGE_TREE", 1):
+                        hit = self.check("matched", count, "report_match", start, "*.py", complete=False)
+                    self.assertEqual(hit["matching_paths"], ["bad/deep/main.py", "good.py"][:count])
+                    self.assertIn(name, hit["summary"])
+                    miss = explain("absent", self.root / start)
+                    self.assertEqual((miss["status"], miss["files_searched"], miss["coverage_complete"]),
+                                     ("partial", count, False))
+                    self.assertIn(name, miss["detail"])
+                    rules.unlink()
 
     def test_narrower_path_avoids_malformed_rule_outside_glob(self):
         self.put("good/main.py")
