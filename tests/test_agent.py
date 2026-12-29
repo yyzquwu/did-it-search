@@ -270,6 +270,37 @@ class AgentTests(unittest.TestCase):
             with self.subTest(error=error), patch("diditsearch.explain.TemporaryDirectory", side_effect=error):
                 self.check("matched", 512, "report_match")
 
+    def test_large_reader_error_is_not_a_config_failure(self):
+        self.large_files()
+        run = _Ripgrep.run
+
+        def fail(rg, cwd, *args, **kwargs):
+            if "--text" in args and kwargs.get("config"):
+                raise OSError("reader failed")
+            return run(rg, cwd, *args, **kwargs)
+
+        with patch.object(_Ripgrep, "run", fail):
+            self.check("error", None, "check_search", complete=False)
+
+    def test_large_cut_name_is_not_a_hit_even_if_the_prefix_exists(self):
+        self.large_files()
+        self.put("a")
+        self.put("b", "")
+        self.put("b-ext", "")
+        self.put("b-extra")
+        run = _Ripgrep.run
+
+        def cut(rg, cwd, *args, **kwargs):
+            if "--fixed-strings" in args:
+                rg.left = len(b"./a\0./b")
+            return run(rg, cwd, *args, **kwargs)
+
+        with patch.object(_Ripgrep, "run", cut):
+            report = self.check("matched", None, "report_match", complete=False)
+            self.assertEqual((report["matching_files"], report["matching_paths"]), (1, ["a"]))
+            self.put("a", "")
+            self.assertEqual(explain("needle", self.root)["status"], "partial")
+
     def test_large_output_preserves_complete_hits(self):
         self.large_files("needle", width=100)
         with patch("diditsearch.explain._OUTPUT_LIMIT", 105000):

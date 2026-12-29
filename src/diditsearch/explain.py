@@ -6,6 +6,7 @@ import re
 import stat
 import subprocess
 import time
+from contextlib import ExitStack
 from heapq import nsmallest
 from itertools import chain, groupby, islice
 from pathlib import Path
@@ -533,20 +534,22 @@ def _batches(files, base, limit, *, config=False):
 
 
 def _scan_files(rg, base, flags, paths, use_config):
+    """Return name records, clean exit and batch coverage for a filename-only scan."""
     if not use_config:
         code, out, err = rg.run(base, *_SCAN, *flags, "--", *paths)
         return out, code in (0, 1) and not err, True
     # ripgrep config takes one argument per line. Only prefixed relative
     # paths go here, never the pattern or a name that could become a flag.
-    try:
-        with TemporaryDirectory() as tmp:
+    with ExitStack() as stack:
+        try:
+            tmp = stack.enter_context(TemporaryDirectory())
             config = Path(tmp) / "paths"
             config.write_text("\n".join(paths), encoding="utf-8", newline="\n")
-            code, out, err = rg.run(
-                base, *_SCAN, "--stats", "--max-count", "1", *flags, "--", config=config
-            )
-    except OSError as exc:
-        raise _ConfigUnavailable from exc
+        except OSError as exc:
+            raise _ConfigUnavailable from exc
+        code, out, err = rg.run(
+            base, *_SCAN, "--stats", "--max-count", "1", *flags, "--", config=config
+        )
 
     # Explicit directories are skipped at depth zero. The stats suffix
     # follows the last NUL, so even a filename containing newlines is safe.
