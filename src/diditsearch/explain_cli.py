@@ -81,6 +81,10 @@ def _skipped_file(path, pattern, report, skipped_count):
     return None
 
 
+def _has_skipped_candidate(report):
+    return any(entry["kind"] in {"hidden", "ignored"} for entry in report.get("skipped_paths", ()))
+
+
 def _diagnose(pattern, path, glob=None, *, timeout=5.0, executable):
     counts = {}
     report = _explain(pattern, path, glob, timeout=timeout, executable=executable, cli_counts=counts)
@@ -89,8 +93,10 @@ def _diagnose(pattern, path, glob=None, *, timeout=5.0, executable):
     follow_up = None
     flags = ["-F", *(["--multiline"] if "\n" in pattern else [])]
     if executable and status in {"partial", "no_match", "no_files"}:
-        if status == "no_files" and glob is not None and not _in_git(Path(path).absolute()):
-            follow_up = [executable, "--no-config", "-n", *flags, "--", pattern, "./-" if path == "-" else path]
+        if status == "no_files" and glob is not None:
+            if not _has_skipped_candidate(report) and not _in_git(Path(path).absolute()):
+                output = "-l" if Path(path).is_dir() else "-n"
+                follow_up = [executable, "--no-config", output, *flags, "--", pattern, "./-" if path == "-" else path]
         elif candidate := _skipped_file(path, pattern, report, skipped_count):
             target, directory = candidate
             output = ["-l"] if directory else ["-H", "-n"]
@@ -117,10 +123,13 @@ def _render(report, stream, *, skipped_count, without_glob=False, display_exe=No
         print(f"Skipped: {_safe(entry['path'])}{suffix} ({_safe(kind)})", file=stream)
         if rule := entry["rule"]:
             print(f"  Rule: {_safe(rule['source'])}:{rule['line']}  {_safe(rule['pattern'])}", file=stream)
+    if without_glob and _has_skipped_candidate(report):
+        print("A skipped file or folder may contain the match.", file=stream)
     if argv := report["follow_up_argv"]:
         filename_only = "-l" in argv[1:argv.index("--")]
         if all(arg.isprintable() for arg in argv):
-            print("To try ripgrep without the glob, run" if without_glob
+            print("To list matching filenames without the glob, run" if without_glob and filename_only
+                  else "To try ripgrep without the glob, run" if without_glob
                   else "To print only the filename if the text matches, run" if filename_only
                   else "To check only that file, run", file=stream)
             print(f"  {_shell_command([display_exe or argv[0], *argv[1:]])}", file=stream)
