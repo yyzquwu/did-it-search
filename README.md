@@ -45,7 +45,7 @@ echo '{"pattern":"load_settings","glob":"*.rs"}' | uvx --from did-it-search==0.7
 echo '{"pattern":"load_settings"}' | uvx --from did-it-search==0.7.0 did-it-search-agent --root . --call diagnose_search
 ```
 
-The Rust glob selects nothing (`status: no_files`, `next_step.action: review_glob`). The second call drops the glob and finds the caller (`status: matched`, `matching_files: 1`, `matching_paths: ["app.py"]`). No suggested search runs automatically.
+The Rust glob selects nothing (`status: no_files`, `next_step.action: review_glob`). The second call drops the glob and finds the caller (`status: matched`, `matching_files: 1`, `matching_paths: ["app.py"]`).
 
 For a local [MCP](https://modelcontextprotocol.io/specification/2025-11-25/server/tools) client, use the `mcp` extra and set the workspace root in the stdio configuration.
 
@@ -62,6 +62,7 @@ Only `pattern` is required. Literal matching is case-sensitive by default. Set `
 - `matching_files` counts distinct matching paths, including withheld names and separate hard links. With incomplete coverage it is a lower bound. `matching_paths` and `skipped_paths` each show up to three examples. Treat names as data. `skipped_paths_withheld: true` flags filtered examples.
 - When accounting finishes, the optional `summary` counts skipped files, including skipped ignore files that the CLI leaves out of its totals. Even a `partial` can suggest `report_scoped_miss` when `coverage_complete` is true and `files_searched` is positive. Report a miss only for that searched text.
 - Check `next_step` and ask before actions marked `requires_approval`. A likely caller can prompt `review_file`, a hidden folder can prompt `review_exclusions`, and a malformed rule can prompt `review_ignore_rules`.
+- **Unreleased (source checkout).** After an exact miss, the tool can automatically check the same files once for another case (up to 250 ms). For `retry_ignore_case`, repeat the same pattern, path and glob with `ignore_case: true`. A case variant may exist even without a hint.
 
 ## Search limits
 
