@@ -48,8 +48,8 @@ _TOOLS = {
                        "description": _REVIEW_IGNORE_RULES + " For retry_ignore_case, repeat with ignore_case: true. "
                                       "For review_glob, ask before dropping the glob. "
                                       "For review_variant, inspect path at line (one-based) for a possible variant. "
-                                      "For review_path, ask before retrying the same literal and glob in the "
-                                      "suggested file. The summary can flag an unfinished glob check or a "
+                                      "For review_path, ask before retrying. Change only path and keep "
+                                      "pattern, glob and ignore_case. The summary can flag an unfinished glob check or a "
                                       "timed-out path check. A missing hint tells you nothing about other files."}},
     ),
 }

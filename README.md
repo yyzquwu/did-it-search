@@ -76,7 +76,7 @@ Ask before actions marked `requires_approval`.
 | `retry_ignore_case` | Repeat the same pattern, path and glob with `ignore_case: true`. Narrow large searches that remain `partial`. |
 | `review_glob` | Ask before dropping the glob. |
 | `review_variant` | Inspect `path` at one-based `line` for different spacing, quotes, line breaks or name style. |
-| `review_path` | Ask before retrying the same literal and glob in the suggested file. |
+| `review_path` | Ask before retrying. Change only `path` to the suggested file. Keep `pattern`, `glob` and `ignore_case`. |
 | `review_file` | Ask to check a skipped file. |
 | `review_exclusions` | Review skipped paths with the user. |
 | `review_ignore_rules` | Ask about a malformed rule, possibly outside the glob. |
@@ -89,6 +89,12 @@ Ask before actions marked `requires_approval`.
 | `check_search` | Check inputs and permissions. |
 
 After a miss, optional checks share 250 ms (500 ms on Windows). Agents can reread searched files for capitalization, check other visible text under the same directory without a filename glob, then recheck the original files for variants. Finally they can search elsewhere in the workspace unless the glob contains a path separator. The CLI can flag a possible variant. Literal counts stay intact. Patterns like `begin.*end` are literal.
+
+**Unreleased changes (not in 0.10.0).** A variant is a possible match. Outside hints carry `ignore_case: true` when used. They require a word boundary at each end of the literal that is a letter, digit or underscore, so `db` skips `feedback` and `run(` can find `run(x)`.
+
+The outside check first lists `HEAD` names across the workspace, including ignored directories but skipping dot directories. It checks the types of `config`, `objects` and `refs` and reads up to 80 bytes of a regular `HEAD` to recognize Git data. An incomplete listing stops the check. Ripgrep excludes recognized trees before searching contents. It reads ignore rules and searches ordinarily visible files outside the requested path, even when the glob is `*` or names a dotfile. It can read binary candidates before rejecting them.
+
+Within the requested path a positive glob can select dotfiles. The variant check rechecks only searched text files. The check without the glob uses ordinary visibility.
 
 The optional `summary` can flag unfinished glob checks or timed-out path checks. A missing hint rules nothing out.
 

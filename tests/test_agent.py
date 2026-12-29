@@ -439,7 +439,74 @@ class AgentTests(unittest.TestCase):
         self.check("no_match", 1, "retry_ignore_case", "docs", "*.py")
 
     @patch("diditsearch.explain._PROBE_SECONDS", 3)
-    def test_outside_path_miss_needs_one_process_and_no_workspace_listing(self):
+    def test_outside_path_globs_never_expand_visibility(self):
+        self.put("docs/read.py", "other")
+        self.put("docs/.env", "other")
+        for glob in ("*", "*.py", ".env", "!*.txt", None):
+            with self.subTest(glob=glob):
+                before = diagnose_search(self.root, "needle", "docs", glob)
+                files = [self.put(name) for name in ("pkg/.env", ".private/main.py", ".hidden.py")]
+                self.assertEqual(diagnose_search(self.root, "needle", "docs", glob), before)
+                for file in files:
+                    file.unlink()
+        self.put("docs/.env")
+        self.check("matched", 1, "report_match", "docs", ".env")
+
+    @patch("diditsearch.explain._PROBE_SECONDS", 3)
+    def test_outside_search_excludes_git_before_content_scan(self):
+        self.put("docs/read", "other")
+        self.put(".ignore", "HEAD\n")
+        for folder in ("backup", "pkg/archive[1]"):
+            self.put(folder + "/HEAD", "ref: refs/heads/main\n")
+            for name in ("config", "refs/ref", "objects/obj"):
+                self.put(folder + "/" + name)
+        run = _Ripgrep.run
+        candidates = []
+
+        def record(rg, cwd, *args, candidate=None, **kwargs):
+            def observe(raw):
+                candidates.append(raw)
+                return candidate(raw)
+
+            return run(rg, cwd, *args, candidate=observe if candidate else None, **kwargs)
+
+        with patch.object(_Ripgrep, "run", record):
+            self.check("no_match", 1, "report_scoped_miss", "docs")
+            self.assertEqual(candidates, [])
+            self.put("pkg/source")
+            self.check("no_match", 1, "review_path", "docs")
+            self.assertEqual(len(candidates), 1)
+
+    @patch("diditsearch.explain._PROBE_SECONDS", 3)
+    def test_outside_retry_keeps_case(self):
+        self.put("docs/read.py", "other")
+        self.put("pkg/code.py", "NEEDLE")
+        result = self.check("no_match", 1, "review_path", "docs", "*.py", ignore_case=True)
+        step = result["next_step"]
+        self.assertIs(step["ignore_case"], True)
+        self.check("matched", 1, "report_match", step["path"], step["glob"], ignore_case=step["ignore_case"])
+
+    @patch("diditsearch.explain._PROBE_SECONDS", 3)
+    def test_outside_path_checks_only_word_edges(self):
+        self.put("docs/read", "other")
+        for pattern, decoy, hit in (("db", "feedback", "db.open()"), ("run(", "rerun(x)", "run(x)"),
+                                    (".id", "a.identifier", "a.id"), ("a.b", "axb", "a.b"),
+                                    ("v2", "v2_1", "v2"), ("_id", "user_id", "_id")):
+            with self.subTest(pattern=pattern):
+                self.put("decoy", decoy)
+                self.check("no_match", 1, "report_scoped_miss", "docs", pattern=pattern)
+                file = self.put("source", hit)
+                result = self.check("no_match", 1, "review_path", "docs", pattern=pattern)
+                self.assertEqual(result["next_step"]["path"], "source")
+                file.unlink()
+
+    def test_variant_summary_is_tentative(self):
+        self.put("cost.py", "result = balance-tax")
+        result = self.check("no_match", 1, "review_variant", pattern="balanceTax")
+        self.assertIn("possible variant", result["summary"].lower())
+
+    @patch("diditsearch.explain._PROBE_SECONDS", 3)
+    def test_outside_path_miss_lists_only_head_markers_before_search(self):
         self.put("docs/read", "other")
         self.put("pkg/source", "unrelated")
         with patch.object(_Ripgrep, "run", autospec=True, side_effect=_Ripgrep.run) as run:
@@ -447,7 +514,9 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(miss["summary"], "No match in the 1 text file searched.")
         args = [call.args for call in run.call_args_list]
         case = next(i for i, cmd in enumerate(args) if "--ignore-case" in cmd)
-        self.assertEqual(len(args), case + 2)
+        self.assertEqual(len(args), case + 3)
+        self.assertIn("--files", args[-2])
+        self.assertIn("HEAD", args[-2])
         self.assertIn("--files-with-matches", args[-1])
         self.assertIn("!/docs", args[-1])
 
@@ -492,7 +561,7 @@ class AgentTests(unittest.TestCase):
     def test_outside_file_matches_when_followed(self):
         self.put("docs/read.py", "other")
         (self.root.parent / ".ignore").write_text("*.py\n")
-        for name, glob in (("top.py", "*.py"), ("pkg/.hidden.py", "*.py"), ("pkg/UPPER.PY", "!*.pyx")):
+        for name, glob in (("top.py", "*.py"), ("pkg/visible.py", "*.py"), ("pkg/UPPER.PY", "!*.pyx")):
             with self.subTest(name=name):
                 file = self.put(name)
                 step = self.check("no_match", 1, "review_path", "docs", glob)["next_step"]
@@ -1594,11 +1663,13 @@ class AgentTests(unittest.TestCase):
             result = diagnose_search(self.root, "é", "inner")
         self.assertTrue(result["coverage_complete"])
         first_probe = next(i for i, args in enumerate(calls) if "--ignore-case" in args)
-        # Only the streaming workspace search follows the quiet case probes.
+        # The HEAD inventory and streaming search follow the quiet case probes.
+        self.assertIn("--files", calls[-2])
+        self.assertIn("HEAD", calls[-2])
         self.assertIn("--files-with-matches", calls[-1])
         self.assertIn("!/inner", calls[-1])
-        self.assertGreater(len(calls) - 1, first_probe)
-        self.assertTrue(all("--quiet" in args and "--ignore-case" in args for args in calls[first_probe:-1]))
+        self.assertGreater(len(calls) - 2, first_probe)
+        self.assertTrue(all("--quiet" in args and "--ignore-case" in args for args in calls[first_probe:-2]))
         exact = calls[:first_probe]
         self.assertGreater(sum("--fixed-strings" in args for args in exact), 1)
         self.assertEqual([args for args in exact if "--invert-match" in args], [exact[-1]])

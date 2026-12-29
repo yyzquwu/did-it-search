@@ -178,6 +178,8 @@ def diagnose_search(root, pattern, path=".", glob=None, *, timeout=5.0, ignore_c
                 if name := matches.probe_path(_safe_path):
                     summary += " Match found outside this path."
                     result["next_step"] = dict(action="review_path", path=name, glob=glob, requires_approval=True)
+                    if ignore_case:
+                        result["next_step"]["ignore_case"] = True
             except _TimeLimit:
                 summary += " Check outside this path incomplete."
             except (_Incomplete, OSError, ValueError):

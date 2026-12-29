@@ -784,7 +784,7 @@ def _classify(rg, base, batch, use_config):
     return paths, excluded, clean and verified
 
 
-_VARIANT_NOTE = "Text found with different spacing, quotes or name style."
+_VARIANT_NOTE = "Possible variant with different spacing, quotes or name style."
 _NAME_BREAK = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|(?<=[^\W_])[_-](?=[^\W_])")
 
 
@@ -896,13 +896,37 @@ def _first_hit(rg, base, files, literal, limit):
     return False
 
 
-def _hit_outside_path(rg, workspace, target, glob, literal, limit, safe_path):
+def _outside_exclusions(rg, workspace, threads):
+    # A filename-only walk finds even ignored HEAD markers before rg opens
+    # any candidates. Never search if the inventory was incomplete.
+    hidden = ("--glob", "!**/.*")
+    code, out, err = rg.run(workspace, *_LIST, threads, "--no-ignore", "--hidden", "--iglob", "HEAD", *hidden, "--", ".")
+    if err or code not in (0, 1):
+        raise _Incomplete("Incomplete Git metadata check.")
+    exclusions = list(hidden)
+    for name in _names(out):
+        folder = workspace / name.parent
+        if rg.in_metadata(str(folder)):
+            if folder == workspace:
+                raise _Incomplete("Workspace is Git metadata.")
+            exclusions.extend(("--glob", "!/" + "/".join(map(_literal_glob, name.parent.parts)) + "/"))
+    return exclusions
+
+
+def _outside_pattern(pattern, case_flag, multiline):
+    # Constrain only word edges. For "run(" the argument may start immediately.
+    start = r"\b" if pattern[0].isalnum() or pattern[0] == "_" else ""
+    end = r"\b" if pattern[-1].isalnum() or pattern[-1] == "_" else ""
+    return (case_flag, *multiline, "-e", start + re.escape(pattern) + end)
+
+
+def _hit_outside_path(rg, workspace, target, glob, pattern_flags, limit, safe_path):
     rg.remaining()
     if workspace != workspace.parent:
         rg.metadata.setdefault(str(workspace.parent), False)
     rg.left = min(rg.left, 128 * 1024)
     flags = ("--glob", glob) if glob else ()
-    # Unlike a positive --glob, a filename type still honors ignores.
+    # A type honors ignores but can select dotfiles. Exclude those separately.
     if glob and not glob.startswith(("!", "#")):
         flags = ("--type-add", "probe:" + glob, "--type", "probe")
     exclude = "!/" + "/".join(map(_literal_glob, target.relative_to(workspace).parts))
@@ -923,7 +947,7 @@ def _hit_outside_path(rg, workspace, target, glob, literal, limit, safe_path):
             return False
         if rg.in_metadata(str(path.parent)):
             return False
-        if path not in _files(rg, workspace, "--no-require-git", *flags, *_prune(rel.parts)):
+        if path not in _files(rg, workspace, "--no-require-git", *exclusions, *_prune(rel.parts)):
             return False
         # An explicit retry applies its glob separately and can start at a nested checkout.
         if path not in _selected(rg, path, False, glob, workspace):
@@ -931,14 +955,16 @@ def _hit_outside_path(rg, workspace, target, glob, literal, limit, safe_path):
         root = _walk_root(path.parent, workspace)
         if root != workspace and path not in _workspace_walk(rg, root, path, True):
             return False
-        if not _first_hit(rg, path.parent, {path}, literal, limit):
+        if not _first_hit(rg, path.parent, {path}, pattern_flags, limit):
             return False
         found = rel.as_posix()
         return True
 
     cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
-    rg.run(workspace, "--no-require-git", f"--threads={min(4, cpus or 1)}", "--line-buffered", "--files-with-matches",
-           "--no-mmap", *literal, *flags, "--glob", exclude, *_METADATA, "--", ".", candidate=verify)
+    threads = f"--threads={min(4, cpus or 1)}"
+    exclusions = _outside_exclusions(rg, workspace, threads)
+    rg.run(workspace, "--no-require-git", threads, "--line-buffered", "--files-with-matches",
+           "--no-mmap", *pattern_flags, *flags, "--glob", exclude, *exclusions, "--", ".", candidate=verify)
     return found
 
 
@@ -1415,7 +1441,8 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
     if (matches is not None and workspace is not None and target != workspace and not matched and not extra_detail
             and not (glob and ("/" in glob or "\\" in glob))):
         # Defer the walk until the agent has checked for higher priority hints.
-        matches.probe_path = partial(_hit_outside_path, rg, workspace, target, glob, literal, limit)
+        outside = _outside_pattern(pattern, case_flag, multiline)
+        matches.probe_path = partial(_hit_outside_path, rg, workspace, target, glob, outside, limit)
     if not selected:
         rg.deadline = min(rg.deadline, time.monotonic() + _PROBE_SECONDS)
         detail = "No files were selected by the requested scope." + _skip_note(ignored, hidden, binary)
@@ -1469,7 +1496,7 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                 if probe_batches and regex and (location := _variant_location(rg, base, probe_batches, regex)):
                     rg.remaining()
                     if matches is None:
-                        detail += " Text found with different spacing, quotes, name style or capitalization."
+                        detail += " Possible variant with different spacing, quotes, name style or capitalization."
                     else:
                         matches.variant = location
         except (_Incomplete, _ConfigUnavailable, OSError, ValueError):
