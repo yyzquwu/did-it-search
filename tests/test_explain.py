@@ -137,6 +137,14 @@ class ExplainTests(unittest.TestCase):
         self.check("error", None, path="repo", glob="[")
         self.check("error", None, pattern="bad\0pattern")
 
+    def test_spaces_only_glob_preserves_hidden_inventory(self):
+        self.put("visible.py", b"other")
+        self.put(".hidden/other.py", b"needle")
+        with patch("diditsearch.explain._LARGE_TREE", 1):
+            report = self.report("no_match", 1, glob="   ")
+        self.assertIn("1 hidden", report["detail"])
+        self.assertEqual(report["skipped_paths"], [self.skip(".hidden", "hidden", True)])
+
     def test_glob_and_explicit_paths_cannot_override_ignores(self):
         self.put(".gitignore", b"/repo/generated/\n/repo/ignored.ts\n")
         self.put("repo/generated/a.ts", b"needle")

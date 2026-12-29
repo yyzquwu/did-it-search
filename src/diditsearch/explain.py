@@ -476,6 +476,17 @@ def _parents(target, files):
     return parents
 
 
+def _existing_rules(parents, remaining):
+    # Avoid constructing Paths and raising FileNotFoundError for every absent rule.
+    for parent in parents:
+        remaining()
+        prefix = os.path.join(str(parent), "")
+        for name in _RULE_NAMES:
+            path = prefix + name
+            if os.access(path, os.F_OK):
+                yield Path(path)
+
+
 def _unreadable_rule(files, base, root, outer, rules, remaining):
     # rg silently skips unreadable rules. Reuse the hidden inventory unless
     # a glob filtered out rule names. Also check ancestors above the start.
@@ -486,7 +497,7 @@ def _unreadable_rule(files, base, root, outer, rules, remaining):
     parents = None
     if rules is None:
         parents = _parents(base, files)
-        rules = (parent / name for parent in parents for name in _RULE_NAMES)
+        rules = _existing_rules(parents, remaining)
     ancestors = (parent / name for parent in base.parents if parent.is_relative_to(outer or root)
                  for name in _RULE_NAMES if name != ".gitignore" or parent.is_relative_to(root))
     for rule in chain(ancestors, rules):
