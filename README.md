@@ -90,11 +90,7 @@ Ask before actions marked `requires_approval`.
 
 After a miss, optional checks share 250 ms (500 ms on Windows). Agents can reread searched files for capitalization, check other visible text under the same directory without a filename glob, then recheck the original files for variants. Finally they can search elsewhere in the workspace unless the glob contains a path separator. The CLI can flag a possible variant. Literal counts stay intact. Patterns like `begin.*end` are literal.
 
-**Unreleased changes (not in 0.10.0).** A variant is a possible match. Outside hints carry `ignore_case: true` when used. They require a word boundary at each end of the literal that is a letter, digit or underscore, so `db` skips `feedback` and `run(` can find `run(x)`.
-
-The outside check first lists `HEAD` names across the workspace, including ignored directories but skipping dot directories. It checks the types of `config`, `objects` and `refs` and reads up to 80 bytes of a regular `HEAD` to recognize Git data. An incomplete listing stops the check. Ripgrep excludes recognized trees before searching contents. It reads ignore rules and searches ordinarily visible files outside the requested path, even when the glob is `*` or names a dotfile. It can read binary candidates before rejecting them.
-
-Within the requested path a positive glob can select dotfiles. The variant check rechecks only searched text files. The check without the glob uses ordinary visibility.
+**Not in 0.10.0 yet.** The search elsewhere skips dotfiles, dot folders and [Git data](#search-limits), even with the glob `*` or `.env`. In the requested folder such a glob can still select dotfiles. The search elsewhere finds whole names only, so `db` does not lead to `feedback`, and `review_path` includes `ignore_case: true` if you used it.
 
 The optional `summary` can flag unfinished glob checks or timed-out path checks. A missing hint rules nothing out.
 

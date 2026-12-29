@@ -896,6 +896,13 @@ def _first_hit(rg, base, files, literal, limit):
     return False
 
 
+# What Git keeps in a bare repository. Linked worktrees can sit beside these
+# names, so a whole folder cannot be excluded. in_metadata rejects the rest.
+_GIT_DATA = ("{*HEAD,*_EDITMSG,*_MSG,branches,common,commondir,config*,description,gc.*,gitdir,hooks,index*,info,"
+             "lfs,logs,modules,objects,packed-refs*,rebase-*,refs,reftable,remotes,rr-cache,sequencer,shallow*,"
+             "sharedindex.*,svn,worktrees}")
+
+
 def _outside_exclusions(rg, workspace, threads):
     # A filename-only walk finds even ignored HEAD markers before rg opens
     # any candidates. Never search if the inventory was incomplete.
@@ -905,19 +912,15 @@ def _outside_exclusions(rg, workspace, threads):
         raise _Incomplete("Incomplete Git metadata check.")
     exclusions = list(hidden)
     for name in _names(out):
-        folder = workspace / name.parent
-        if rg.in_metadata(str(folder)):
-            if folder == workspace:
-                raise _Incomplete("Workspace is Git metadata.")
-            exclusions.extend(("--glob", "!/" + "/".join(map(_literal_glob, name.parent.parts)) + "/"))
+        if rg.in_metadata(str(workspace / name.parent)):
+            exclusions.extend(("--glob", "!/" + "/".join((*map(_literal_glob, name.parent.parts), _GIT_DATA))))
     return exclusions
 
 
 def _outside_pattern(pattern, case_flag, multiline):
-    # Constrain only word edges. For "run(" the argument may start immediately.
-    start = r"\b" if pattern[0].isalnum() or pattern[0] == "_" else ""
-    end = r"\b" if pattern[-1].isalnum() or pattern[-1] == "_" else ""
-    return (case_flag, *multiline, "-e", start + re.escape(pattern) + end)
+    # Never cut a name in two, but let "run(" match "run(x". This tests both
+    # sides of each edge, so only rg decides what belongs to a word.
+    return (case_flag, *multiline, "-e", r"(?m:^|\b|[^\w\n])" + re.escape(pattern) + r"(?m:$|\b|[^\w\n])")
 
 
 def _hit_outside_path(rg, workspace, target, glob, pattern_flags, limit, safe_path):
