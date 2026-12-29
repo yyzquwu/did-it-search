@@ -46,8 +46,10 @@ _TOOLS = {
                                     "description": "Present when the output filter withheld a skipped example."},
          "next_step": {"type": "object", "required": ["action"],
                        "description": _REVIEW_IGNORE_RULES + " For retry_ignore_case, repeat the same pattern, "
-                                      "path and glob with ignore_case: true. The automatic check can time out "
-                                      "without a hint."}},
+                                      "path and glob with ignore_case: true. After a miss, the tool can spend "
+                                      "up to 250 ms total checking other capitalization and visible text files "
+                                      "in the same folder without the filename glob, but review_glob still "
+                                      "requires approval. Checks can time out without a hint."}},
     ),
 }
 
