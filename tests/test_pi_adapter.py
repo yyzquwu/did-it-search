@@ -101,7 +101,12 @@ class PiAdapterTests(unittest.TestCase):
         })
 
     def test_standalone_miss_conflicts_with_a_hit(self):
-        for detail in ("No matches found\nwarning:1: diagnostics", "file:1: hello\r\nNo matches found\r\n"):
+        for detail in (
+            "No matches found\nwarning:1: diagnostics",
+            "file:1: hello\r\nNo matches found\r\n",
+            "file:1: hello\nNo matches found ",
+            "No matches found\rfile:1: hello",
+        ):
             with self.subTest(detail=detail):
                 self.write_tool(f"return {{content: [{{type: 'text', text: {json.dumps(detail)}}}]}};")
                 run = self.run_adapter()
@@ -113,6 +118,7 @@ class PiAdapterTests(unittest.TestCase):
             "report-2- final.ts:1: hello",
             "release-1- candidate/app.js:1: hello",
             "file:1: No matches found\r\n",
+            "file:1: No matches found ",
             "file-1- before\nfile:2: hello... [truncated]\nfile-3- after\n\n"
             "[100 matches limit reached. Use limit=200 for more, or refine pattern. "
             "50.0KB limit reached. Some lines truncated to 500 chars. Use read tool to see full lines]",
