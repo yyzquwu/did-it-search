@@ -298,7 +298,58 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(hit["skipped_paths"], default["skipped_paths"])
         self.put("src/api.py", "other")
         self.put("src/binary.py", "LEGACY[0]\nCALL\0")
+        self.check("partial", 2, "review_glob", **args)
+        retry = diagnose_search(self.root, args["pattern"], "src")
+        self.assertEqual(retry["matching_paths"], ["src/config.PY"])
+        self.put("src/config.PY", "other")
         self.check("partial", 2, "review_file", **args)
+
+    def test_literal_notice_is_selective(self):
+        self.put("main.py", r"actual\s+text")
+        for pattern in (r"fn\s+build", r"\bname\b", r"call\(", "begin.*end"):
+            miss = self.check("no_match", 1, "report_scoped_miss", pattern=pattern)
+            self.assertIn("literal", miss["summary"])
+        for pattern in ("foo(", "a.b", "[0]", "x*y", r"C:\src\bin", r"file\\settings"):
+            miss = self.check("no_match", 1, "report_scoped_miss", pattern=pattern)
+            self.assertNotIn("literal", miss["summary"])
+        hit = self.check("matched", 1, "report_match", pattern=r"actual\s+text")
+        self.assertNotIn("literal", hit["summary"])
+
+    def test_glob_hint_checks_only_visible_text_in_same_directory(self):
+        self.put("src/main.cpp", "other")
+        self.put("src/.hidden.c")
+        self.put("src/.cache/data.c")
+        self.put("src/binary.c", "needle\0")
+        self.put("src/ignored.c")
+        self.put(".gitignore", "src/ignored.c\n")
+        self.put("elsewhere/main.c")
+        before = self.check("no_match", 1, "report_scoped_miss", "src", "*.cpp")
+        self.put("src/main.c")
+        result = self.check("no_match", 1, "review_glob", "src", "*.cpp")
+        self.assertEqual(result["next_step"], dict(action="review_glob", path="src", glob=None,
+                                                   requires_approval=True))
+        self.assertEqual(dict(result, summary=before["summary"], next_step=before["next_step"]), before)
+        self.assertEqual(diagnose_search(self.root, "needle", "src")["matching_paths"], ["src/main.c"])
+        self.put("src/main.cpp", "Needle")
+        self.check("no_match", 1, "retry_ignore_case", "src", "*.cpp")
+
+    def test_case_and_glob_checks_share_one_deadline(self):
+        self.put("main.c")
+        self.put("main.cpp", "other")
+        deadlines = []
+        run = _Ripgrep.run
+
+        def record(rg, cwd, *args, **kwargs):
+            if "--quiet" in args and "--fixed-strings" in args:
+                deadlines.append(rg.deadline)
+            return run(rg, cwd, *args, **kwargs)
+
+        with patch.object(_Ripgrep, "run", record):
+            self.check("no_match", 1, "review_glob", glob="*.cpp")
+        self.assertEqual(len(deadlines), 2)
+        self.assertEqual(deadlines[0], deadlines[1])
+        with patch("diditsearch.explain._PROBE_SECONDS", 0):
+            self.check("no_match", 1, "report_scoped_miss", glob="*.cpp")
 
     def test_case_hint_uses_ripgrep_unicode_folding(self):
         self.put("sample", "CAFÉ ſ K")

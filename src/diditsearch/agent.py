@@ -1,6 +1,7 @@
 """Workspace-scoped literal search diagnostics for agents."""
 
 import os
+import re
 from pathlib import PurePath
 
 from .explain import _explain, _INVALID_UTF8, _Matches, _path, _rg_path
@@ -35,7 +36,11 @@ def _scope(root, path):
         raise ValueError("Expected a local workspace directory and an unlinked path inside it.") from None
 
 
-def _summary(report, matches):
+# Match syntax in the query, never compile or execute the caller's pattern.
+_REGEX_SYNTAX = re.compile(r"(?<!\\)\\(?:[sb](?!\w)|\()|\.\*")
+
+
+def _summary(report, matches, pattern):
     if matches.encoding_note == _INVALID_UTF8:
         return "Some searched text is invalid UTF-8. Ask before retrying with a UTF-8 copy."
     if matches.encoding_note:
@@ -53,6 +58,10 @@ def _summary(report, matches):
         message = f"No match in the {files} searched."
         if matches.case_hit:
             message += " Text found in a different case."
+        elif matches.glob_hit:
+            message += " Match found without the glob."
+        elif _REGEX_SYNTAX.search(pattern):
+            message += " Searched as literal text."
     counts = [f"{n} {kind} file{'s' if n != 1 else ''}"
               for kind, n in matches.skipped_counts.items() if n]
     return message + (" Skipped " + ", ".join(counts) + "." if counts else "")
@@ -76,7 +85,8 @@ def _next(report, path, glob, skipped, matches, pattern):
         return {"action": "narrow_scope"}
     if matches.case_hit:
         return {"action": "retry_ignore_case", "ignore_case": True}
-    if status == "no_files" and glob is not None and all(p["kind"] == "excluded" for p in report["skipped_paths"]):
+    if matches.glob_hit or (status == "no_files" and glob is not None
+                            and all(p["kind"] == "excluded" for p in report["skipped_paths"])):
         return {"action": "review_glob", "path": path, "glob": None, "requires_approval": True}
     if status == "partial" or report["skipped_paths"]:
         positive = glob and not glob.startswith(("!", "#")) and glob not in {"*", "**", "**/*"}
@@ -144,7 +154,7 @@ def diagnose_search(root, pattern, path=".", glob=None, *, timeout=5.0, ignore_c
         "matching_files": matches.count, "matching_paths": [p for p in hits if len(p) <= 1024 and _relative(p)],
         "next_step": _next(report, rel.as_posix(), glob, skipped, matches, pattern),
     }
-    if summary := _summary(report, matches):
+    if summary := _summary(report, matches, pattern):
         result["summary"] = summary
     if len(skipped) < len(report["skipped_paths"]):
         result["skipped_paths_withheld"] = True
