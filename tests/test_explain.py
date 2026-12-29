@@ -107,6 +107,20 @@ class ExplainTests(unittest.TestCase):
         self.assertIn("2 binary", detail)
         self.check("partial", 0, path="late.txt")
 
+    def test_nul_check_uses_decoded_bytes_on_long_or_invalid_lines(self):
+        binary = [b"\0needle", b"nee\0dle\r", b"needle\0", b"\xff\0\xff\n",
+                  b"line\r\n" * 20000 + b"needle\0", b"x" * 1_100_000 + b"\0\r\n"]
+        text = [b"", b"\xff\r\n", b"x" * 1_100_000 + b"\xffa+b[.]"]
+        for codec in ("utf-16-le", "utf-16-be"):
+            binary.append("\ufeffneedle\0".encode(codec))
+            text.append("\ufeffa+b[.]".encode(codec))
+        for i, data in enumerate(binary + text):
+            self.put(str(i), data)
+        detail = self.check("partial", len(text))
+        self.assertIn(f"{len(binary)} binary", detail)
+        self.check("matched", len(text), "a+b[.]")
+        self.check("partial", len(text), "a+b.")
+
     def test_hidden_git_metadata_and_configuration(self):
         self.put(".git/metadata.txt", b"needle")
         self.put(".hidden.txt", b"needle")
@@ -238,7 +252,7 @@ class ExplainTests(unittest.TestCase):
         self.put("visible.txt", b"other")
         for i in range(12):
             self.put(f".cache/long-generated-filename-{i}.txt", b"needle")
-        with patch("diditsearch.explain._OUTPUT_LIMIT", 180):
+        with patch("diditsearch.explain._OUTPUT_LIMIT", 500):
             report = self.report("no_match", 1)
         self.assertFalse(report["coverage_complete"])
         self.assertIn("output limit", report["detail"])

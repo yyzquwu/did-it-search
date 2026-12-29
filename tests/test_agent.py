@@ -277,7 +277,7 @@ class AgentTests(unittest.TestCase):
 
     def test_large_stats_stop_after_first_matching_line(self):
         self.large_files("needle\n" * 20)
-        self.put("asset", "\0\n" * 100_000)
+        self.put("asset", "\0" * 100_000 + "\n\0")
         counts = []
         run = _Ripgrep.run
 
@@ -292,6 +292,34 @@ class AgentTests(unittest.TestCase):
         with patch.object(_Ripgrep, "run", observe):
             self.check("matched", 512, "report_match")
         self.assertEqual(counts, [1, 512])
+
+    def test_argv_scans_require_a_full_count(self):
+        self.put("a", "")
+        last = self.put("b", "")
+        run = _Ripgrep.run
+
+        def interrupt(rg, cwd, *args, **kwargs):
+            if phase not in args:
+                return run(rg, cwd, *args, **kwargs)
+            if missing_stats:
+                code, out, err = run(rg, cwd, *args, **kwargs)
+                return code, out[:out.rfind(b"\0") + 1], err
+            last.unlink()
+            last.mkdir()
+            try:
+                return run(rg, cwd, *args, **kwargs)
+            finally:
+                last.rmdir()
+                last.touch()
+
+        for phase in ("--text", "--fixed-strings"):
+            for missing_stats in (False, True):
+                with (self.subTest(phase=phase, missing_stats=missing_stats),
+                      patch.object(_Ripgrep, "run", interrupt)):
+                    report = diagnose_search(self.root, "needle")
+                    self.assertEqual(report["status"], "partial", report)
+                    self.assertFalse(report["coverage_complete"])
+                    self.assertEqual(report["skipped_paths"], [])
 
     def test_large_directory_replacement(self):
         last = self.large_files()
@@ -735,7 +763,8 @@ class AgentTests(unittest.TestCase):
         for local in (False, True):
             if local:
                 self.put("src/.gitignore", "blocked/\n")
-            with patch("diditsearch.explain._OUTPUT_LIMIT", 180):
+            # Allow both scan statistics blocks, then cut off the inventory.
+            with patch("diditsearch.explain._OUTPUT_LIMIT", 500):
                 result = self.check("matched", 1, "report_match", "src", "*.py", complete=False)
             self.assertEqual(result["matching_paths"], ["src/a.py"])
 
@@ -778,7 +807,7 @@ class AgentTests(unittest.TestCase):
         for i in range(12):
             self.put(f"{path}/f{i}.py", "other" if i else "needle")
         self.put(f"{path}/README.md")
-        with patch("diditsearch.explain._OUTPUT_LIMIT", 1650):
+        with patch("diditsearch.explain._OUTPUT_LIMIT", 2000):
             result = self.check("matched", 12, "report_match", path, "*.py")
         self.assertEqual(result["matching_paths"], [f"{path}/f0.py"])
 
@@ -804,7 +833,7 @@ class AgentTests(unittest.TestCase):
         self.put("src/caller.py")
         for i in range(24):
             self.put(f"src/cache-generated-directory-with-a-long-name-{i:02}/caller.py", "decoy")
-        with patch("diditsearch.explain._ARG_LIMIT", 1200), patch("diditsearch.explain._OUTPUT_LIMIT", 180):
+        with patch("diditsearch.explain._ARG_LIMIT", 1200), patch("diditsearch.explain._OUTPUT_LIMIT", 500):
             result = self.check("matched", 1, "report_match", "src", "caller.py", complete=False)
         self.assertEqual(result["matching_paths"], ["src/caller.py"])
 
@@ -861,7 +890,7 @@ class AgentTests(unittest.TestCase):
               patch("diditsearch.explain._ARG_LIMIT", 1200), patch("diditsearch.explain._PROCESS_LIMIT", 12)):
             result = self.check("matched", 25, "report_match", "src", "*")
         self.assertEqual(result["matching_paths"], [caller])
-        [filters] = [c.kwargs["config"] for c in run.call_args_list if "config" in c.kwargs]
+        [filters] = [c.kwargs["config"] for c in run.call_args_list if c.kwargs.get("config")]
         self.assertFalse(filters.exists())
 
     @unittest.skipIf(os.name == "nt", "Windows disallows newlines in filenames")
@@ -921,6 +950,31 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(result["matching_paths"], ["inner/a", "inner/" + last])
         self.assertFalse(any(last in call.args[0] for call in prune.call_args_list))
 
+    def test_outer_short_group_keeps_hit_once_across_retries(self):
+        self.outer_scope()
+        self.put("inner/a", "")
+        self.put("inner/b")
+        last = self.put("inner/c", "")
+        run = _Ripgrep.run
+
+        def short_group(rg, cwd, *args, **kwargs):
+            if "--fixed-strings" not in args or len(args[args.index("--") + 1:]) == 1:
+                return run(rg, cwd, *args, **kwargs)
+            last.unlink()
+            last.mkdir()
+            try:
+                return run(rg, cwd, *args, **kwargs)
+            finally:
+                last.rmdir()
+                last.touch()
+
+        for limit, searched in ((10, None), (64, 3)):
+            with (patch.object(_Ripgrep, "run", short_group),
+                  patch("diditsearch.explain._PROCESS_LIMIT", limit)):
+                result = self.check("matched", searched, "report_match", "inner", complete=False)
+                self.assertEqual(result["matching_files"], 1)
+                self.assertEqual(result["matching_paths"], ["inner/b"])
+
     def test_outer_retries_failed_groups_in_order(self):
         self.outer_scope()
         for name in "abc":
@@ -929,11 +983,13 @@ class AgentTests(unittest.TestCase):
 
         def fail_group(rg, cwd, *args, **kwargs):
             if phase in args and len(args[args.index("--") + 1:]) > 1:
+                if phase == "--fixed-strings":
+                    raise OSError("reader failed")
                 return 2, b"", b"unreadable"
             return run(rg, cwd, *args, **kwargs)
 
         with patch.object(_Ripgrep, "run", fail_group):
-            for phase in ("--files-without-match", "--files-with-matches"):
+            for phase in ("--files-without-match", "--files-with-matches", "--fixed-strings"):
                 with self.subTest(phase=phase):
                     result = self.check("matched", 3, "report_match", "inner", complete=False)
                     self.assertEqual(result["matching_paths"], ["inner/a", "inner/b", "inner/c"])
