@@ -458,6 +458,18 @@ class AgentTests(unittest.TestCase):
             self.check("no_match", 1, "report_scoped_miss", pattern=query)
         self.check("no_match", 1, "review_variant", pattern="noIgnoreParent")
 
+    def test_variant_edges_with_underscore_or_mark(self):
+        for query, decoy, name in (
+            ("_private_name", "other_privateName", "_privateName"),
+            ("private_name_", "privateName_other", "privateName_"),
+            ("client cafe\u0301", "clientCafe\u0301Backup", "clientCafe\u0301"),
+        ):
+            with self.subTest(query=query):
+                self.put("sample", f"{decoy}\n")
+                self.check("no_match", 1, "report_scoped_miss", pattern=query)
+                self.put("sample", f"{decoy}\n{name}\n")
+                self.assertEqual(self.check("no_match", 1, "review_variant", pattern=query)["next_step"]["line"], 2)
+
     def test_variant_cli_case_only(self):
         file = self.put("sample", "PLEASE WAIT")
         self.assertIn("capitalization", explain("please wait", file)["detail"])
