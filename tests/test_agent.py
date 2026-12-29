@@ -108,6 +108,23 @@ class AgentTests(unittest.TestCase):
             self.put(f"{i:03}-{'x' * width}.go", data)
         return self.put("last.go", data)
 
+    def test_large_stats_stop_after_first_matching_line(self):
+        self.large_files("needle\n" * 20)
+        self.put("asset", "\0\n" * 100_000)
+        counts = []
+        run = _Ripgrep.run
+
+        def observe(rg, cwd, *args, **kwargs):
+            code, out, err = run(rg, cwd, *args, **kwargs)
+            if "--stats" in args:
+                stats = out.rpartition(b"\0")[2]
+                counts.append(int(stats.split()[0]))
+            return code, out, err
+
+        with patch.object(_Ripgrep, "run", observe):
+            self.check("matched", 512, "report_match")
+        self.assertEqual(counts, [1, 512])
+
     def test_large_directory_replacement(self):
         last = self.large_files()
         self.put(".ignore", "y\n")

@@ -164,6 +164,9 @@ class _Ripgrep:
             def read(pipe, dst, limit):
                 dst.extend(pipe.read(limit + 1))
                 if len(dst) > limit:
+                    # A Windows launcher can leave rg holding both pipes.
+                    # Signal a broken pipe before waiting for the other reader.
+                    pipe.close()
                     proc.kill()
 
             readers = (Thread(target=read, args=(proc.stdout, out, self.left)),
@@ -510,7 +513,9 @@ def _scan_files(rg, base, flags, paths, use_config):
         with TemporaryDirectory() as tmp:
             config = Path(tmp) / "paths"
             config.write_text("\n".join(paths), encoding="utf-8", newline="\n")
-            code, out, err = rg.run(base, *_SCAN, "--stats", *flags, "--", config=config)
+            code, out, err = rg.run(
+                base, *_SCAN, "--stats", "--max-count", "1", *flags, "--", config=config
+            )
     except OSError as exc:
         raise _ConfigUnavailable from exc
 
