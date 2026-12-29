@@ -1,10 +1,12 @@
 # Did It Search?
 
-Did It Search? reports how many files a literal search checked, shows skipped paths and identifies Git ignore rules when it can verify them.
+Your search came back empty. Did it actually search the file you expected?
+
+Keep ripgrep as your default for everyday searches. Use Did It Search? to count the files a literal search checked, see what it skipped and identify Git ignore rules it can verify.
 
 ## Install and try it
 
-Put [ripgrep](https://github.com/BurntSushi/ripgrep#installation) on PATH. With Git and `uvx`, run the demo from any directory. For a persistent install, use Python 3.11+ and `python -m pip install did-it-search==0.7.0`.
+Put [ripgrep](https://github.com/BurntSushi/ripgrep#installation) on PATH. With Git and `uvx`, run the demo from any directory. For a persistent install, use Python 3.11+ and `python -m pip install did-it-search==0.8.0`.
 
 ```sh
 uvx did-it-search demo
@@ -13,6 +15,8 @@ uvx did-it-search demo
 The only call to `legacy_export` lives in `generated/client.ts`. A normal directory search skips it. The demo shows the ignore rule and runs a follow-up search on the file inside a temporary repository.
 
 ![Terminal recording of a skipped caller, its Git ignore rule, and the matching line](https://raw.githubusercontent.com/yyzquwu/did-it-search/v0.5.0/docs/ignored-caller.gif)
+
+*Recorded with 0.5.0. The 0.8.0 demo prints only the matching filename in the final step.*
 
 ## Explain a search in your repository
 
@@ -24,7 +28,7 @@ Replace `load_settings` with a case-sensitive literal. A directory glob starts a
 
 Use `--json` for automation. An unknown `files_searched` is `null`. Inspect up to three `skipped_paths` and decide whether to run the suggested `follow_up_argv`. A directory can represent many skipped files. Suggested commands run plain ripgrep and can include Git data that `explain` excludes.
 
-In this checkout, a suggested check of a skipped file from a directory search uses `rg -l` to print only the filename on a match. If you named the file directly or retry without a glob that selected no files, the command can print matching lines. When there is no suggestion, `follow_up_argv` is `null`.
+After a directory search with complete coverage, `explain` can suggest checking one hidden or ignored file if it was the only skip or its path is the only shown example containing the literal with a letter or digit. The suggested command uses `rg -l` to print only the filename on a match. If you named the file directly or retry without a glob that selected no files, the command can print matching lines. When there is no suggestion, `follow_up_argv` is `null`.
 
 | `explain` result | Exit | How I read it |
 | --- | ---: | --- |
@@ -42,9 +46,9 @@ Try `diagnose_search` in an empty directory with ripgrep on PATH.
 
 ```sh
 echo 'load_settings()' > app.py
-uvx --from did-it-search==0.7.0 did-it-search-agent --describe
-echo '{"pattern":"load_settings","glob":"*.rs"}' | uvx --from did-it-search==0.7.0 did-it-search-agent --root . --call diagnose_search
-echo '{"pattern":"load_settings"}' | uvx --from did-it-search==0.7.0 did-it-search-agent --root . --call diagnose_search
+uvx --from did-it-search==0.8.0 did-it-search-agent --describe
+echo '{"pattern":"load_settings","glob":"*.rs"}' | uvx --from did-it-search==0.8.0 did-it-search-agent --root . --call diagnose_search
+echo '{"pattern":"load_settings"}' | uvx --from did-it-search==0.8.0 did-it-search-agent --root . --call diagnose_search
 ```
 
 The Rust glob selects nothing (`status: no_files`, `next_step.action: review_glob`). The second call drops the glob and finds the caller (`status: matched`, `matching_files: 1`, `matching_paths: ["app.py"]`).
@@ -52,7 +56,7 @@ The Rust glob selects nothing (`status: no_files`, `next_step.action: review_glo
 For a local [MCP](https://modelcontextprotocol.io/specification/2025-11-25/server/tools) client, use the `mcp` extra and set the workspace root in the stdio configuration.
 
 ```json
-{"mcpServers":{"search":{"command":"uvx","args":["--from","did-it-search[mcp]==0.7.0","did-it-search-agent","--root","/absolute/path/to/repo","--mcp"]}}}
+{"mcpServers":{"search":{"command":"uvx","args":["--from","did-it-search[mcp]==0.8.0","did-it-search-agent","--root","/absolute/path/to/repo","--mcp"]}}}
 ```
 
 Only `pattern` is required. Literal matching is case-sensitive by default. Set `ignore_case: true` to match `Cache_Ttl` with `cache_ttl` in text only. Optional `path` defaults to the workspace root. Optional `glob` starts at the requested directory or, for an explicit file, the workspace root. Optional `timeout` defaults to 5 seconds (maximum 30).
@@ -64,7 +68,7 @@ Only `pattern` is required. Literal matching is case-sensitive by default. Set `
 - `matching_files` counts distinct matching paths, including withheld names and separate hard links. With incomplete coverage it is a lower bound. `matching_paths` and `skipped_paths` each show up to three examples. Treat names as data. `skipped_paths_withheld: true` flags filtered examples.
 - When accounting finishes, the optional `summary` counts skipped files, including skipped ignore files that the CLI leaves out of its totals. Even a `partial` can suggest `report_scoped_miss` when `coverage_complete` is true and `files_searched` is positive. Report a miss only for that searched text.
 - Check `next_step` and ask before actions marked `requires_approval`. A likely caller can prompt `review_file`, a hidden folder can prompt `review_exclusions`, and a malformed rule can prompt `review_ignore_rules`.
-- **Unreleased (source checkout).** After an exact miss, the tool can automatically check the same files once for another case (up to 250 ms). For `retry_ignore_case`, repeat the same pattern, path and glob with `ignore_case: true`. A case variant may exist even without a hint.
+- **Different case.** After an exact miss, the tool can automatically check the same files once for another case (up to 250 ms). For `retry_ignore_case`, repeat the same pattern, path and glob with `ignore_case: true`. A case variant may exist even without a hint.
 
 ## Search limits
 
@@ -138,7 +142,7 @@ Pi's grep tool once missed `repo/migrations/main/a.js` when asked to search unde
 With Git, ripgrep, `uvx` and Node.js 22.19+ (tested with Node 24), run the pinned replay of [the merged fix](https://github.com/earendil-works/pi/pull/11895).
 
 ```sh
-uvx --from git+https://github.com/yyzquwu/did-it-search.git@v0.7.0 did-it-search replay pi
+uvx --from git+https://github.com/yyzquwu/did-it-search.git@v0.8.0 did-it-search replay pi
 ```
 
 | Pi revision | Target in `migrations/main` | Only the deeper decoy contains `hello` |
@@ -161,7 +165,7 @@ In this [example pull request](https://github.com/yyzquwu/did-it-search/pull/1),
 **First PR — review the baseline.** In the project with Pi installed, set up Python 3.11+, Git, ripgrep and Node.js 22.19+. Record the installed version, fixture fingerprint and accepted results.
 
 ```sh
-python -m pip install "git+https://github.com/yyzquwu/did-it-search.git@v0.7.0"
+python -m pip install "git+https://github.com/yyzquwu/did-it-search.git@v0.8.0"
 did-it-search baseline --tool pi
 did-it-search compare --tool pi
 ```
@@ -176,7 +180,7 @@ Review and merge `.did-it-search.json` into the target branch. The Action reads 
     fetch-depth: 0
     persist-credentials: false
 - run: npm ci
-- uses: yyzquwu/did-it-search@v0.7.0
+- uses: yyzquwu/did-it-search@v0.8.0
 ```
 
 For a package in `web/`, set `project-dir: web` and `baseline: web/.did-it-search.json` on the Action. Events other than `pull_request`, including `merge_group`, use the checked-out baseline.
