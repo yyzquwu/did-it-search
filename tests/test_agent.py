@@ -479,18 +479,21 @@ class AgentTests(unittest.TestCase):
 
     @patch("diditsearch.explain._PROBE_SECONDS", 3)
     def test_outside_search_keeps_worktrees_in_a_bare_repository(self):
-        for bare in ("", "archive/"):
+        for bare, other in (("archive/", "indexer"), ("backup/", "hooks"), ("", "config-service")):
             with self.subTest(bare=bare):
-                for name in ("config", "refs/ref", "objects/obj", "worktrees/first/HEAD", "hooks/x"):
+                # More Git files than candidates. They must not crowd out the hit.
+                for name in ("config", "refs/ref", "objects/obj", "worktrees/first/HEAD", "info/x", *map(str, range(9))):
                     self.put(bare + name)
                 self.put(bare + "HEAD", "ref: refs/heads/main\n")
                 self.put(bare + "first/.git", "gitdir: ../worktrees/first\n")
                 self.put(bare + "first/docs/read", "other")
                 self.check("no_match", 1, "report_scoped_miss", bare + "first/docs")
-                file = self.put(bare + "first/src/hit.py")
+                self.put(bare + other + "/.git", "gitdir: ../worktrees/other\n")
+                self.put(bare + other + "/src/hit.py")
                 result = self.check("no_match", 1, "review_path", bare + "first/docs")
-                self.assertEqual(result["next_step"]["path"], bare + "first/src/hit.py")
-                file.unlink()
+                self.assertEqual(result["next_step"]["path"], bare + other + "/src/hit.py")
+                if bare:
+                    shutil.rmtree(self.root / bare)
 
     @patch("diditsearch.explain._PROBE_SECONDS", 3)
     def test_outside_retry_keeps_case(self):
@@ -507,7 +510,7 @@ class AgentTests(unittest.TestCase):
         for pattern, decoy, hit in (("db", "feedback", "db.open()"), ("run(", "rerun(x)", "run(x)"),
                                     (".id", "a.identifier", "a.id"), ("a.b", "axb", "a.b"),
                                     ("v2", "v2_1", "v2"), ("_id", "user_id", "_id"),
-                                    ("cafe\u0301", "cafe\u0301teria", "cafe\u0301 = 1"), ("one\ntwo", "one\ntwos", "one\ntwo")):
+                                    ("cafe\u0301", "cafe\u0301teria", "cafe\u0301 = 1"), ("one\ntwo", "one\ntwos", "one\ntwo"), ("a\tb  c", "a\tb  cd", "a\tb  c")):
             with self.subTest(pattern=pattern):
                 self.put("decoy", decoy)
                 self.check("no_match", 1, "report_scoped_miss", "docs", pattern=pattern)

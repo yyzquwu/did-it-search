@@ -896,11 +896,9 @@ def _first_hit(rg, base, files, literal, limit):
     return False
 
 
-# What Git keeps in a bare repository. Linked worktrees can sit beside these
-# names, so a whole folder cannot be excluded. in_metadata rejects the rest.
-_GIT_DATA = ("{*HEAD,*_EDITMSG,*_MSG,branches,common,commondir,config*,description,gc.*,gitdir,hooks,index*,info,"
-             "lfs,logs,modules,objects,packed-refs*,rebase-*,refs,reftable,remotes,rr-cache,sequencer,shallow*,"
-             "sharedindex.*,svn,worktrees}")
+# Folders that Git keeps in a bare repository, next to possible linked worktrees.
+_GIT_FOLDERS = {"branches", "hooks", "info", "lfs", "logs", "modules", "objects", "rebase-apply", "rebase-merge", "refs",
+                "reftable", "remotes", "rr-cache", "sequencer", "svn", "worktrees"}
 
 
 def _outside_exclusions(rg, workspace, threads):
@@ -912,15 +910,25 @@ def _outside_exclusions(rg, workspace, threads):
         raise _Incomplete("Incomplete Git metadata check.")
     exclusions = list(hidden)
     for name in _names(out):
-        if rg.in_metadata(str(workspace / name.parent)):
-            exclusions.extend(("--glob", "!/" + "/".join((*map(_literal_glob, name.parent.parts), _GIT_DATA))))
+        folder = workspace / name.parent
+        if not rg.in_metadata(str(folder)) or rg.in_metadata(str(folder.parent)):
+            continue
+        # Keep other folders. They can be or contain linked worktrees.
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                rg.remaining()
+                if not entry.is_dir(follow_symlinks=False) or entry.name in _GIT_FOLDERS and not os.path.lexists(
+                        os.path.join(entry.path, ".git")):
+                    exclusions.extend(("--glob", "!/" + "/".join(map(_literal_glob, (*name.parent.parts, entry.name)))))
     return exclusions
 
 
 def _outside_pattern(pattern, case_flag, multiline):
     # Never cut a name in two, but let "run(" match "run(x". This tests both
     # sides of each edge, so only rg decides what belongs to a word.
-    return (case_flag, *multiline, "-e", r"(?m:^|\b|[^\w\n])" + re.escape(pattern) + r"(?m:$|\b|[^\w\n])")
+    # Old rg versions reject an escaped space, so write whitespace as a code.
+    text = "".join(rf"\x{{{ord(c):x}}}" if c.isspace() else re.escape(c) for c in pattern)
+    return (case_flag, *multiline, "-e", r"(?m:^|\b|[^\w\n])" + text + r"(?m:$|\b|[^\w\n])")
 
 
 def _hit_outside_path(rg, workspace, target, glob, pattern_flags, limit, safe_path):
