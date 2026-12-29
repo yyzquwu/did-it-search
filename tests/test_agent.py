@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from diditsearch.agent import diagnose_search
-from diditsearch.explain import _explain, _prune, _Ripgrep, explain
+from diditsearch.explain import _explain, _git_head, _prune, _Ripgrep, explain
 
 
 class AgentTests(unittest.TestCase):
@@ -27,8 +27,8 @@ class AgentTests(unittest.TestCase):
         (self.root / ".git").mkdir()
         self.put("nested/.git", "gitdir: ../.git\n")
         for checkout in (self.root / "nested", self.root):
-            for name in ("HEAD", "config"):
-                (checkout / name).touch()
+            self.put(checkout / "HEAD", "ref: refs/heads/main\n")
+            (checkout / "config").touch()
             for name in ("objects", "refs"):
                 (checkout / name).mkdir()
             hit = self.put(checkout / "src/hit.txt")
@@ -61,11 +61,14 @@ class AgentTests(unittest.TestCase):
         def git(*args):
             subprocess.run(["git", *args], check=True, capture_output=True, timeout=15)
 
-        for layout in ("bare", "wrapper", "checkout"):
+        for layout in ("bare", "wrapper", "checkout", "separate"):
             with self.subTest(layout=layout):
                 root = self.root / layout
-                admin = {"bare": root, "wrapper": root / ".bare", "checkout": root / ".git"}[layout]
-                if layout == "checkout":
+                admin = {"wrapper": root / ".bare", "checkout": root / ".git"}.get(layout, root)
+                if layout == "separate":
+                    admin = root / "admin"
+                    git("init", "-q", "--separate-git-dir", admin, root)
+                elif layout == "checkout":
                     git("init", "-q", root)
                 else:
                     git("init", "-q", "--bare", admin)
@@ -76,7 +79,15 @@ class AgentTests(unittest.TestCase):
                     tree = parent / branch
                     git("--git-dir", admin, "worktree", "add", "--orphan", "-b", branch, tree)
                     self.put(tree / "src/hit.py")
-                    self.put(admin / "worktrees" / branch / "decoy.py")
+                    decoy = self.put(admin / "worktrees" / branch / "decoy.py")
+                    for target in (decoy.parent, decoy):
+                        self.assertEqual(explain("needle", target)["files_searched"], 0)
+                        if layout == "checkout":
+                            with self.assertRaises(ValueError):
+                                diagnose_search(root, "needle", target.relative_to(root))
+                        else:
+                            result = diagnose_search(root, "needle", target.relative_to(root))
+                            self.assertEqual(result["files_searched"], 0)
                 self.put(admin / "modules/sub/decoy.py")
                 for path, count in ((parent, 2), (parent / "first", 1), (parent / "first/src", 1),
                                     (parent / "first/src/hit.py", 1)):
@@ -91,12 +102,46 @@ class AgentTests(unittest.TestCase):
                 self.assertEqual(diagnose_search(parent / "first", "needle")["matching_paths"], ["src/hit.py"])
                 self.assertEqual(diagnose_search(root, "needle")["matching_files"], 0 if layout == "checkout" else 2)
 
+    def test_worktree_marker_names_are_source(self):
+        for name in ("HEAD", "gitdir", "commondir"):
+            self.put(f"fixture/{name}", "sample")
+        self.put("fixture/source.py")
+        for count in (4, 516):
+            if count == 516:
+                self.large_files()
+            for result in (explain("needle", self.root), diagnose_search(self.root, "needle")):
+                self.assertEqual((result["status"], result["files_searched"]), ("matched", count))
+                self.assertTrue(result["coverage_complete"])
+
+    @unittest.skipUnless(os.name == "posix", "Requires FIFO and symlink support")
+    def test_special_head_files_are_not_opened(self):
+        head = self.root / "HEAD"
+        os.mkfifo(head)
+        with patch("builtins.open", side_effect=AssertionError):
+            self.assertFalse(_git_head(head))
+            self.assertFalse(_git_head(Path(os.devnull)))
+            head.unlink()
+            head.symlink_to("refs/heads/main")
+            self.assertTrue(_git_head(head))
+            head.unlink()
+            head.symlink_to("refs/../sample")
+            self.assertFalse(_git_head(head))
+
     def test_partial_git_layout_and_nested_checkout_are_source(self):
         self.put("fixture/HEAD", "sample")
         self.put("fixture/refs/sample.py")
         self.put("fixture/objects/sample.py")
         self.assertEqual(diagnose_search(self.root, "needle")["matching_files"], 2)
         self.put("fixture/config", "[core]\n\tbare = true\n")
+        for head in ("sample", "f" * 41, "ref: refs/", "ref: refs/heads/main\nextra", "0" * 4096):
+            self.put("fixture/HEAD", head)
+            self.assertEqual(explain("needle", self.root)["status"], "matched")
+            self.assertEqual(diagnose_search(self.root, "needle")["matching_files"], 2)
+        for head in ("a" * 40, "F" * 64 + "\n", "ref: refs/heads/main\n"):
+            self.put("fixture/HEAD", head)
+            self.assertEqual(diagnose_search(self.root, "needle")["files_searched"], 0)
+        with patch("diditsearch.explain.open", side_effect=PermissionError):
+            self.assertEqual(diagnose_search(self.root, "needle")["matching_files"], 2)
         (self.root / "fixture/project/.git").mkdir(parents=True)
         self.put("fixture/project/hit.py")
         self.put("fixture/project/.git/modules/sub/decoy.py")
@@ -253,7 +298,7 @@ class AgentTests(unittest.TestCase):
         self.large_files()
         for i in range(9):
             self.put(f"source/{i}.go", "")
-        self.put("archive/HEAD")
+        self.put("archive/HEAD", "ref: refs/heads/main\n")
         self.put("archive/config")
         self.put("archive/objects/private.go")
         self.put("archive/refs/.hidden.go")

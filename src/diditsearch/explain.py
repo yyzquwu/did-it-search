@@ -123,6 +123,36 @@ def _rg_path():
     return None
 
 
+def _git_head(path):
+    # Don't follow a replacement link or block if a FIFO replaces the file.
+    def opener(name, flags):
+        return os.open(name, flags | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0))
+
+    try:
+        mode = path.lstat().st_mode
+        if stat.S_ISLNK(mode):
+            head = b"ref: " + os.fsencode(os.readlink(path))
+        elif stat.S_ISREG(mode):
+            with open(path, "rb", buffering=0, opener=opener) as file:
+                if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                    return False
+                data = file.read(1025)
+            if len(data) > 1024:
+                return False
+            head = data.removesuffix(b"\n").removesuffix(b"\r")
+            if len(head) in (40, 64) and re.fullmatch(rb"[0-9a-fA-F]+", head):
+                return True
+        else:
+            return False
+    except OSError:
+        return False
+    if not re.fullmatch(rb"ref:[ \t]*refs/[^\x00-\x20\x7f~^:?*\[\\]+", head):
+        return False
+    return (b".." not in head and b"@{" not in head and not head.endswith(b".")
+            and all(part and not part.startswith(b".") and not part.endswith(b".lock")
+                    for part in head.split(b"/")[1:]))
+
+
 class _Ripgrep:
     def __init__(self, deadline, executable):
         self.metadata = {}
@@ -149,11 +179,11 @@ class _Ripgrep:
         for path in reversed(pending):
             if inside:
                 inside = not os.path.exists(os.path.join(path, ".git"))
-            elif (os.path.isfile(os.path.join(path, "HEAD"))
+            elif (os.path.lexists(os.path.join(path, "HEAD"))
                   and not os.path.exists(os.path.join(path, ".git"))):
                 root = Path(path)
-                inside = ((root / "commondir").is_file() and (root / "gitdir").is_file()
-                          or (root / "objects").is_dir() and (root / "refs").is_dir() and (root / "config").is_file())
+                inside = ((root / "objects").is_dir() and (root / "refs").is_dir()
+                          and (root / "config").is_file() and _git_head(root / "HEAD"))
             self.metadata[path] = inside
         return inside
 
