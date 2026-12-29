@@ -276,8 +276,11 @@ class AgentTests(unittest.TestCase):
         result = self.check("matched", 2, "report_match", pattern="-needle[.]\nprivate")
         self.assertEqual(result["matching_paths"], ["src/a.py"])
         self.assertNotIn("needle", json.dumps(result))
-        miss = self.check("no_match", 2, "report_scoped_miss", pattern="Needle")
+        miss = self.check("no_match", 2, "retry_ignore_case", pattern="Needle")
+        self.assertEqual(miss["next_step"], {"action": "retry_ignore_case", "ignore_case": True})
+        self.assertIn("different case", miss["summary"])
         self.assertEqual(miss["matching_files"], 0)
+        self.assertEqual(miss["matching_paths"], [])
         self.check("no_match", 2, "report_scoped_miss", pattern="-needle.", glob="*.py")
 
     def test_ignore_case_only_affects_literal_text(self):
@@ -287,11 +290,48 @@ class AgentTests(unittest.TestCase):
         self.put("src/ignored.py", "legacy[0]\ncall")
         self.put(".gitignore", "src/ignored.py\n")
         args = dict(path="src", glob="*.py", pattern="legacy[0]\ncall")
-        default = self.check("partial", 2, "review_file", **args)
+        default = self.check("partial", 2, "retry_ignore_case", **args)
         self.assertEqual(default, diagnose_search(self.root, **args, ignore_case=False))
         hit = self.check("matched", 2, "report_match", **args, ignore_case=True)
         self.assertEqual(hit["matching_paths"], ["src/api.py"])
         self.assertEqual(hit["skipped_paths"], default["skipped_paths"])
+        self.put("src/api.py", "other")
+        self.put("src/binary.py", "LEGACY[0]\nCALL\0")
+        self.check("partial", 2, "review_file", **args)
+
+    def test_case_hint_uses_ripgrep_unicode_folding(self):
+        self.put("sample", "CAFÉ ſ K")
+        with patch("diditsearch.explain._LARGE_TREE", 1):
+            for query in ("café", "s", "K"):
+                self.check("no_match", 1, "retry_ignore_case", pattern=query)
+            self.put("bad").write_bytes(b"\xff")
+            self.check("partial", 2, "review_encoding", pattern="café", complete=False)
+            self.check("no_match", 2, "report_scoped_miss", pattern="SKIP")
+
+    def test_optional_case_probe_respects_budget_and_exact_hits(self):
+        self.put("sample", "TARGET")
+        run = _Ripgrep.run
+        probes = []
+
+        def exhaust(rg, cwd, *args, **kwargs):
+            if "--quiet" in args and "--ignore-case" in args:
+                probes.append(args)
+                if len(probes) == 1:
+                    rg.runs = 0
+                else:
+                    rg.deadline = 0
+            return run(rg, cwd, *args, **kwargs)
+
+        with patch.object(_Ripgrep, "run", exhaust):
+            self.check("matched", 1, "report_match", pattern="TARGET")
+            self.check("no_match", 1, "report_scoped_miss", pattern="123")
+            self.check("no_match", 1, "report_scoped_miss", pattern="other", ignore_case=True)
+            self.assertEqual(probes, [])
+            miss = self.check("no_match", 1, "report_scoped_miss", pattern="target")
+            self.assertEqual(len(probes), 1)
+            self.assertEqual(miss, diagnose_search(self.root, "123"))
+            self.assertEqual(miss, diagnose_search(self.root, "target"))
+            self.assertEqual(len(probes), 2)
 
     def test_matching_paths_use_existing_search_and_cap_examples(self):
         for i in range(5):
@@ -1076,9 +1116,17 @@ class AgentTests(unittest.TestCase):
         with patch.object(_Ripgrep, "run", record):
             result = diagnose_search(self.root, "é", "inner")
         self.assertTrue(result["coverage_complete"])
-        self.assertGreater(sum("--fixed-strings" in args for args in calls), 1)
-        self.assertEqual([args for args in calls if "--invert-match" in args], [calls[-1]])
-        self.assertEqual(len(calls[-1]) - calls[-1].index("--") - 1, 20)
+        first_probe = next(i for i, args in enumerate(calls) if "--ignore-case" in args)
+        self.assertTrue(all("--quiet" in args and "--ignore-case" in args for args in calls[first_probe:]))
+        exact = calls[:first_probe]
+        self.assertGreater(sum("--fixed-strings" in args for args in exact), 1)
+        self.assertEqual([args for args in exact if "--invert-match" in args], [exact[-1]])
+        self.assertEqual(len(exact[-1]) - exact[-1].index("--") - 1, 20)
+
+        calls.clear()
+        with patch.object(_Ripgrep, "run", record):
+            self.check("no_match", 20, "retry_ignore_case", "inner", pattern="OTHER")
+        self.assertEqual(sum("--ignore-case" in args for args in calls), 1)
 
     def test_encoding_check_reports_limit_after_examples(self):
         self.put("a.txt", "text")
