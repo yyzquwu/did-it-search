@@ -613,12 +613,12 @@ def _classify(rg, base, batch, use_config):
     # in parallel: literal output order matters when the name budget runs out.
     options = ("--text", "--mmap")
     # Stats count every occurrence. Consume through end of line as raw bytes.
-    # On larger batches use the last NUL, which rg 14+ finds by scanning
-    # backwards. Parallelism offsets the cost of that pattern on rg 13.
+    # For parallel batches, stop at the first NUL instead. This is faster on
+    # zero padding, but costs more on a single long line with a late NUL.
     nul = r"(?-u)\x00.*"
     if len(batch) >= 8:
         options += ("--threads=8",)
-        nul = r"(?-u)\x00[^\x00]*$"
+        nul = r"(?-u)^[^\x00]*\x00"
     clean = True
     if use_config:
         flags = (*options, "--files-with-matches", "-e", nul)
