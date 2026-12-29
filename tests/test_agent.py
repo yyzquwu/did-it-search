@@ -83,7 +83,16 @@ class AgentTests(unittest.TestCase):
         result = diagnose_search(self.root, "needle")
         self.assertEqual(result["next_step"], {"action": "report_scoped_miss"})
         self.assertEqual(result["summary"], "No match in the 1 text file searched. "
-                         "Skipped 5 ignored files, 2 hidden files, 5 binary files.")
+                         "Skipped 7 hidden or ignored files, 5 binary files.")
+
+    def test_outer_exclusion_counts_locally_reincluded_rules_once(self):
+        self.put(".gitignore", "src/\n")
+        self.put("src/.ignore", "!.other\n!.gitignore\n")
+        self.put("src/.gitignore", "# rule\n")
+        self.put("src/.other", "")
+        self.put("src/public", "")
+        result = self.check("partial", 0, "review_exclusions", "src", pattern="TOKEN")
+        self.assertEqual(result["summary"], "No text files searched. Skipped 4 hidden or ignored files.")
 
     def test_hidden_rules_count_only_when_skipped(self):
         for name in (".gitignore", ".ignore", ".rgignore"):
@@ -91,7 +100,7 @@ class AgentTests(unittest.TestCase):
         self.put("a.py", "other")
         self.put("b.py", "other")
         result = diagnose_search(self.root, "needle")
-        self.assertEqual(result["summary"], "No match in the 2 text files searched. Skipped 3 hidden files.")
+        self.assertEqual(result["summary"], "No match in the 2 text files searched. Skipped 3 hidden or ignored files.")
         self.assertEqual(result["skipped_paths"], [])
         self.assertNotIn("hidden", explain("needle", self.root)["detail"])
         self.assertEqual(diagnose_search(self.root, "needle", glob="*.py")["summary"],

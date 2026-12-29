@@ -186,7 +186,7 @@ class AgentEvidenceTests(unittest.TestCase):
                     message = {"matched": "Match found. Searched 1 text file.",
                                "no_files": "No text files searched.",
                                "no_match": "No match in the 1 text file searched."}
-                    counts = "2 hidden files" if skipped else "1 hidden file"
+                    counts = "2 hidden or ignored files" if skipped else "1 hidden or ignored file"
                     expected["summary"] = f"{message[status]} Skipped {counts}."
                 self.assertEqual(result, expected)
 

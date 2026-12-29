@@ -807,8 +807,7 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
                         hidden_paths -= local
                     skipped.update(dict.fromkeys(hidden_paths, "hidden"))
                     examples = _sample(base, all_selected, skipped, binaries, rg.remaining)
-                # Agent totals include hidden rule files omitted from examples.
-                hidden = len(all_selected) - len(selected) if matches is not None else len(hidden_paths)
+                hidden = len(hidden_paths)
             elif not selected and Path(target.name) not in _CONTROL_NAMES:
                 examples = [_skip(base, target, "excluded")]
             rg.remaining()
@@ -834,7 +833,9 @@ def _explain(pattern, path, glob, *, timeout, executable, workspace=None, matche
         return _result("error", str(exc), skipped_paths=examples)
 
     if matches is not None and not extra_detail:
-        matches.skipped_counts = dict(ignored=ignored, hidden=hidden, binary=binary)
+        # The inventory includes eligible files and rule files omitted from examples.
+        inventory = all_selected if directory else selected
+        matches.skipped_counts = {"hidden or ignored": len(inventory) - len(eligible), "binary": binary}
     if workspace is None and not extra_detail and any(item["kind"] == "ignored" for item in examples):
         try:
             _attribute(rg, root, base, examples)

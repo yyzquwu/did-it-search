@@ -79,7 +79,7 @@ For a local [MCP](https://modelcontextprotocol.io/specification/2025-11-25/serve
 
 In this checkout (unreleased), agent calls also accept `ignore_case` (boolean, default `false`). For example, `{"pattern":"cache_ttl","ignore_case":true}` also matches `Cache_Ttl` and `CACHE_TTL`. This applies only to literal text. The pinned PyPI version above requires case-sensitive searches.
 
-The unreleased checkout adds an optional `summary` to agent replies. A finished `partial` search can say “No match in the 5689 text files searched.” and count ignored, hidden and binary files. Report a miss only for searched text when `coverage_complete` is true and `files_searched` is positive. With incomplete coverage, the summary warns of possible additional matches and names the limit when known. An incomplete search without a match may omit the summary.
+The unreleased checkout adds an optional `summary` to agent replies. A finished `partial` search can say “No match in the 5689 text files searched. Skipped 55 hidden or ignored files, 1392 binary files.” Report a miss only for searched text when `coverage_complete` is true and `files_searched` is positive. An incomplete search names the limit when known. Only an incomplete search that found a match warns of possible additional matches. An incomplete search without a match may omit the summary.
 
 Suggestions can use the requested path or filtered examples. Even a finished miss can recommend `review_file` for an explicitly requested file or a likely text file whose name fits the pattern or a positive glob. If only hidden folders fit the glob, `review_exclusions` can name a folder to inspect with approval.
 
