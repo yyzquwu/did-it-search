@@ -22,7 +22,9 @@ uvx did-it-search explain load_settings . --glob '*.py'
 
 Replace `load_settings` with a case-sensitive literal. A directory glob starts at the directory you search. For a file under the current directory, match its path from the current directory. For example, `src/app.py` matches `src/*.py` when named directly and `*.py` when searching `src`.
 
-Use `--json` for automation. An unknown `files_searched` is `null`. Inspect up to three `skipped_paths` and decide whether to run the suggested `follow_up_argv`. Suggested commands run plain ripgrep and can include Git data that `explain` excludes. A directory can represent many skipped files.
+Use `--json` for automation. An unknown `files_searched` is `null`. Inspect up to three `skipped_paths` and decide whether to run the suggested `follow_up_argv`. A directory can represent many skipped files. Suggested commands run plain ripgrep and can include Git data that `explain` excludes.
+
+In this checkout, a suggested check of a skipped file from a directory search uses `rg -l` to print only the filename on a match. If you named the file directly or retry without a glob that selected no files, the command can print matching lines. When there is no suggestion, `follow_up_argv` is `null`.
 
 | `explain` result | Exit | How I read it |
 | --- | ---: | --- |
