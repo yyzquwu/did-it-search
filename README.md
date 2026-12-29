@@ -27,7 +27,7 @@ Use `--json` for automation. An unknown `files_searched` is `null`. Inspect up t
 | `explain` result | Exit | How I read it |
 | --- | ---: | --- |
 | `matched` | 0 | At least one text file matched. Other files may still have been skipped. |
-| `no_match` | 1 | The search finished without finding the literal in the searched text. |
+| `no_match` | 1 | No match was found in the searched text. If `coverage_complete` is false, narrow the scope before reporting a miss. |
 | `no_files` | 1 | The requested scope selected nothing. Check the glob and directory. |
 | `partial` | 2 | Check exclusions or resource limits before drawing a conclusion. |
 | `missing_path` or `error` | 2 | Check the path, dependencies and diagnostic. |
